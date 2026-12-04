@@ -1,4 +1,4 @@
-```yaml
+
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -10,4 +10,4 @@ jobs:
       with:
         name: MultiLineFix-dylib
         path: MultiLineFix.dylib
-```
+
