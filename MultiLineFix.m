@@ -2,6 +2,8 @@
 #import <Security/Security.h>
 #import <Intents/Intents.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
+#include <string.h>
 
 // DYLD_INTERPOSE macro for pure non-jailbreak C function hooking
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -52,6 +54,10 @@ static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict) {
     if (ag && m[(__bridge id)kSecAttrAccessGroup]) {
         m[(__bridge id)kSecAttrAccessGroup] = ag;
     }
+    // Sideloaded apps have no iCloud keychain entitlement, so a query carrying
+    // kSecAttrSynchronizable triggers a sync-access failure (password popup / error).
+    // Drop it so the item is stored/queried as a local (non-synchronizable) keychain item.
+    [m removeObjectForKey:(__bridge id)kSecAttrSynchronizable];
     return (__bridge_retained CFDictionaryRef)m;
 }
 
@@ -89,6 +95,30 @@ DYLD_INTERPOSE(hooked_SecItemAdd, SecItemAdd)
 DYLD_INTERPOSE(hooked_SecItemCopyMatching, SecItemCopyMatching)
 DYLD_INTERPOSE(hooked_SecItemUpdate, SecItemUpdate)
 DYLD_INTERPOSE(hooked_SecItemDelete, SecItemDelete)
+
+// Some code (LINE included) resolves the keychain functions through dlsym instead of
+// binding them at launch, which the __interpose section above cannot catch. Interposing
+// dlsym itself closes that path. dyld does not interpose calls made from the interposing
+// image itself, so the dlsym(handle, symbol) below reaches the real implementation.
+void *hooked_dlsym(void *handle, const char *symbol) {
+    if (symbol != NULL) {
+        if (strcmp(symbol, "SecItemAdd") == 0) {
+            return (void *)hooked_SecItemAdd;
+        }
+        if (strcmp(symbol, "SecItemCopyMatching") == 0) {
+            return (void *)hooked_SecItemCopyMatching;
+        }
+        if (strcmp(symbol, "SecItemUpdate") == 0) {
+            return (void *)hooked_SecItemUpdate;
+        }
+        if (strcmp(symbol, "SecItemDelete") == 0) {
+            return (void *)hooked_SecItemDelete;
+        }
+    }
+    return dlsym(handle, symbol);
+}
+
+DYLD_INTERPOSE(hooked_dlsym, dlsym)
 
 @interface NSFileManager (MultiLineFix)
 @end
