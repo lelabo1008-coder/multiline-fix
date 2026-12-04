@@ -2,7 +2,7 @@
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
     - uses: actions/checkout@v4
     - run: xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -miphoneos-version-min=15.0 -framework Foundation -framework Security -framework Intents -install_name @executable_path/Frameworks/MultiLineFix.dylib -o MultiLineFix.dylib MultiLineFix.m
