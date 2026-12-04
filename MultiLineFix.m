@@ -1,0 +1,140 @@
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <Intents/Intents.h>
+#import <objc/runtime.h>
+
+// DYLD_INTERPOSE macro for pure non-jailbreak C function hooking
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+__attribute__((used)) static struct { const void *replacement; const void *replacee; } _interpose_##_replacee \
+__attribute__((section("__DATA,__interpose"))) = { (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
+
+static NSString *g_teamIDPrefix = nil;
+static NSString *g_targetAccessGroup = nil;
+
+static NSString *getDynamicAccessGroup(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrAccount: @"MultiLineFix_TeamID_Probe",
+            (__bridge id)kSecAttrService: @"MultiLineFix_Probe_Service",
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+            (__bridge id)kSecReturnAttributes: @YES
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecItemNotFound) {
+            NSMutableDictionary *addQuery = [query mutableCopy];
+            addQuery[(__bridge id)kSecValueData] = [@"probe" dataUsingEncoding:NSUTF8StringEncoding];
+            status = SecItemAdd((__bridge CFDictionaryRef)addQuery, &result);
+        }
+        if (status == errSecSuccess && result != NULL) {
+            NSDictionary *attrs = (__bridge_transfer NSDictionary *)result;
+            NSString *ag = attrs[(__bridge id)kSecAttrAccessGroup];
+            if ([ag isKindOfClass:[NSString class]] && ag.length > 0) {
+                g_targetAccessGroup = [ag copy];
+                NSRange dot = [ag rangeOfString:@"."];
+                if (dot.location != NSNotFound) {
+                    g_teamIDPrefix = [[ag substringToIndex:dot.location + 1] copy];
+                }
+            }
+        }
+    });
+    return g_targetAccessGroup;
+}
+
+static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict) {
+    if (!dict) return NULL;
+    NSMutableDictionary *m = [(__bridge NSDictionary *)dict mutableCopy];
+    // Preserve kSecAttrService (PoppiPudding method: never overwrite Service!)
+    // Dynamically rewrite kSecAttrAccessGroup if present or needed
+    NSString *ag = getDynamicAccessGroup();
+    if (ag && m[(__bridge id)kSecAttrAccessGroup]) {
+        m[(__bridge id)kSecAttrAccessGroup] = ag;
+    }
+    return (__bridge_retained CFDictionaryRef)m;
+}
+
+OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    CFDictionaryRef fixed = rewriteKeychainDict(attributes);
+    OSStatus st = SecItemAdd(fixed ? fixed : attributes, result);
+    if (fixed) CFRelease(fixed);
+    return st;
+}
+
+OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    CFDictionaryRef fixed = rewriteKeychainDict(query);
+    OSStatus st = SecItemCopyMatching(fixed ? fixed : query, result);
+    if (fixed) CFRelease(fixed);
+    return st;
+}
+
+OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+    CFDictionaryRef fixedQ = rewriteKeychainDict(query);
+    CFDictionaryRef fixedA = rewriteKeychainDict(attributesToUpdate);
+    OSStatus st = SecItemUpdate(fixedQ ? fixedQ : query, fixedA ? fixedA : attributesToUpdate);
+    if (fixedQ) CFRelease(fixedQ);
+    if (fixedA) CFRelease(fixedA);
+    return st;
+}
+
+OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
+    CFDictionaryRef fixed = rewriteKeychainDict(query);
+    OSStatus st = SecItemDelete(fixed ? fixed : query);
+    if (fixed) CFRelease(fixed);
+    return st;
+}
+
+DYLD_INTERPOSE(hooked_SecItemAdd, SecItemAdd)
+DYLD_INTERPOSE(hooked_SecItemCopyMatching, SecItemCopyMatching)
+DYLD_INTERPOSE(hooked_SecItemUpdate, SecItemUpdate)
+DYLD_INTERPOSE(hooked_SecItemDelete, SecItemDelete)
+
+@interface NSFileManager (MultiLineFix)
+@end
+
+@implementation NSFileManager (MultiLineFix)
+- (NSURL *)mlf_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+    NSURL *orig = [self mlf_containerURLForSecurityApplicationGroupIdentifier:groupIdentifier];
+    if (orig) return orig;
+
+    NSArray<NSURL *> *libs = [self URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask];
+    if (libs.count == 0) return nil;
+
+    NSString *safeName = groupIdentifier.length > 0 ? groupIdentifier : @"default.group";
+    NSURL *fakeDir = [[libs.firstObject URLByAppendingPathComponent:@"FakeGroupContainers"] URLByAppendingPathComponent:safeName];
+    if (![self fileExistsAtPath:fakeDir.path]) {
+        [self createDirectoryAtURL:fakeDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    return fakeDir;
+}
+@end
+
+@interface INVocabulary (MultiLineFix)
+@end
+
+@implementation INVocabulary (MultiLineFix)
+- (void)mlf_setVocabularyStrings:(NSOrderedSet<NSString *> *)vocabulary ofType:(INVocabularyStringType)type {
+    // Prevent Siri vocabulary crash on sideloaded bundle
+}
+@end
+
+__attribute__((constructor))
+static void MultiLineFixInit(void) {
+    // Initialize dynamic TeamID access group probe
+    getDynamicAccessGroup();
+
+    // Swizzle NSFileManager containerURLForSecurityApplicationGroupIdentifier:
+    Class fmClass = [NSFileManager class];
+    Method m1 = class_getInstanceMethod(fmClass, @selector(containerURLForSecurityApplicationGroupIdentifier:));
+    Method m2 = class_getInstanceMethod(fmClass, @selector(mlf_containerURLForSecurityApplicationGroupIdentifier:));
+    if (m1 && m2) method_exchangeImplementations(m1, m2);
+
+    // Swizzle INVocabulary setVocabularyStrings:ofType:
+    Class invClass = [INVocabulary class];
+    if (invClass) {
+        Method s1 = class_getInstanceMethod(invClass, @selector(setVocabularyStrings:ofType:));
+        Method s2 = class_getInstanceMethod(invClass, @selector(mlf_setVocabularyStrings:ofType:));
+        if (s1 && s2) method_exchangeImplementations(s1, s2);
+    }
+}
