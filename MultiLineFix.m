@@ -2,7 +2,6 @@
 #import <Security/Security.h>
 #import <Intents/Intents.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <dlfcn.h>
 #include <string.h>
 #include <stdarg.h>
@@ -12,8 +11,16 @@
 __attribute__((used)) static struct { const void *replacement; const void *replacee; } _interpose_##_replacee \
 __attribute__((section("__DATA,__interpose"))) = { (const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
 
+// Access group resolved once at launch.
+//   g_baseAccessGroup   : whatever an unlabelled probe landed in (e.g. "M8CVQK8GFR.*")
+//   g_targetAccessGroup : the group every keychain call is rewritten to
+//   g_agIsWildcard      : g_targetAccessGroup still carries the "*" pattern, so it can only
+//                         replace an explicit group, never be filled in for a new search
 static NSString *g_teamIDPrefix = nil;
+static NSString *g_baseAccessGroup = nil;
 static NSString *g_targetAccessGroup = nil;
+static BOOL g_agIsWildcard = NO;
+static BOOL g_specificAGConfirmed = NO;
 
 // --- Diagnostic log -------------------------------------------------------
 // Writes to <Documents>/mlf_log.txt so the log is reachable from the Files app
@@ -64,47 +71,177 @@ static void mlf_log(NSString *fmt, ...) {
     inLog = NO;
 }
 
+// --- Access group discovery ----------------------------------------------
+// Two probes are used. The first one asks for nothing in particular and reports the
+// group the profile grants by default; on a wildcard profile ("TEAMID.*") that value
+// is a pattern, which means every LINE copy shares one keychain drawer. The second
+// probe asks for the concrete "<team>.<bundle id>" group of this app; when the profile
+// allows it, SecItemAdd succeeds and the copies get physically separate drawers.
+
+static NSMutableDictionary *mlf_probeQuery(NSString *account, NSString *service, NSString *accessGroup) {
+    NSMutableDictionary *q = [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: account,
+        (__bridge id)kSecAttrService: service,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+        (__bridge id)kSecReturnAttributes: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+    } mutableCopy];
+    if (accessGroup.length > 0) {
+        q[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    }
+    return q;
+}
+
+// Returns the access group the probe item actually carries, or nil when it is absent.
+static NSString *mlf_probeReadAG(NSString *account, NSString *service, NSString *accessGroup) {
+    NSDictionary *q = mlf_probeQuery(account, service, accessGroup);
+    CFTypeRef result = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &result);
+    NSString *ag = nil;
+    if (st == errSecSuccess && result != NULL) {
+        NSDictionary *attributes = (__bridge_transfer NSDictionary *)result;
+        id value = attributes[(__bridge id)kSecAttrAccessGroup];
+        if ([value isKindOfClass:[NSString class]] && [value length] > 0) {
+            ag = [value copy];
+        }
+    } else if (result != NULL) {
+        CFRelease(result);
+    }
+    return ag;
+}
+
+// Writes the probe item for the given group. errSecDuplicateItem means the group is
+// usable too (an earlier launch already stored the probe there).
+static OSStatus mlf_probeWrite(NSString *account, NSString *service, NSString *accessGroup) {
+    NSMutableDictionary *attributes = [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: account,
+        (__bridge id)kSecAttrService: service,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock
+    } mutableCopy];
+    if (accessGroup.length > 0) {
+        attributes[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    }
+    attributes[(__bridge id)kSecValueData] = [@"mlf-probe" dataUsingEncoding:NSUTF8StringEncoding];
+    OSStatus st = SecItemAdd((__bridge CFDictionaryRef)attributes, NULL);
+    if (st == errSecDuplicateItem) st = errSecSuccess;
+    return st;
+}
+
+// Reads (or creates then reads) a probe item and returns the group it landed in.
+static NSString *mlf_probeAccessGroup(NSString *account, NSString *service, NSString *requestedAG, OSStatus *outStatus) {
+    NSString *ag = mlf_probeReadAG(account, service, requestedAG);
+    OSStatus st = errSecSuccess;
+    if (!ag) {
+        st = mlf_probeWrite(account, service, requestedAG);
+        if (st == errSecSuccess) {
+            ag = mlf_probeReadAG(account, service, requestedAG);
+            if (!ag) {
+                // The item was created and the group was accepted; a read-back that is
+                // not available yet still lets us trust the group we asked for.
+                ag = requestedAG;
+            }
+        }
+    }
+    if (outStatus) *outStatus = st;
+    return ag;
+}
+
 static NSString *getDynamicAccessGroup(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSDictionary *query = @{
-            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrAccount: @"MultiLineFix_TeamID_Probe",
-            (__bridge id)kSecAttrService: @"MultiLineFix_Probe_Service",
-            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
-            (__bridge id)kSecReturnAttributes: @YES
-        };
-        CFTypeRef result = NULL;
-        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-        if (status == errSecItemNotFound) {
-            NSMutableDictionary *addQuery = [query mutableCopy];
-            addQuery[(__bridge id)kSecValueData] = [@"probe" dataUsingEncoding:NSUTF8StringEncoding];
-            status = SecItemAdd((__bridge CFDictionaryRef)addQuery, &result);
+        OSStatus baseStatus = errSecSuccess;
+        NSString *baseAG = mlf_probeAccessGroup(@"MultiLineFix_TeamID_Probe",
+                                                @"MultiLineFix_Probe_Service",
+                                                nil, &baseStatus);
+        if (baseAG.length == 0) {
+            mlf_log(@"AG_PROBE base failed st=%ld", (long)baseStatus);
+            return;
         }
-        if (status == errSecSuccess && result != NULL) {
-            NSDictionary *attrs = (__bridge_transfer NSDictionary *)result;
-            NSString *ag = attrs[(__bridge id)kSecAttrAccessGroup];
-            if ([ag isKindOfClass:[NSString class]] && ag.length > 0) {
-                g_targetAccessGroup = [ag copy];
-                NSRange dot = [ag rangeOfString:@"."];
-                if (dot.location != NSNotFound) {
-                    g_teamIDPrefix = [[ag substringToIndex:dot.location + 1] copy];
+        g_baseAccessGroup = [baseAG copy];
+
+        NSRange dot = [baseAG rangeOfString:@"."];
+        if (dot.location != NSNotFound) {
+            g_teamIDPrefix = [[baseAG substringToIndex:dot.location + 1] copy];
+        }
+
+        if ([baseAG hasSuffix:@".*"] && g_teamIDPrefix.length > 0) {
+            NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+            if (bundleID.length > 0) {
+                NSString *specificAG = [g_teamIDPrefix stringByAppendingString:bundleID];
+                OSStatus specificStatus = errSecSuccess;
+                NSString *landedAG = mlf_probeAccessGroup(@"MultiLineFix_AG_Probe",
+                                                          @"MultiLineFix_AG_Probe_Service",
+                                                          specificAG, &specificStatus);
+                if (landedAG.length > 0) {
+                    g_targetAccessGroup = [landedAG copy];
+                    g_agIsWildcard = NO;
+                    g_specificAGConfirmed = YES;
+                    mlf_log(@"AG_PROBE base=%@ specific=%@ landed=%@ st=%ld OK",
+                            baseAG, specificAG, landedAG, (long)specificStatus);
+                } else {
+                    g_targetAccessGroup = [baseAG copy];
+                    g_agIsWildcard = YES;
+                    g_specificAGConfirmed = NO;
+                    mlf_log(@"AG_PROBE base=%@ specific=%@ st=%ld FAILED fallback=base",
+                            baseAG, specificAG, (long)specificStatus);
                 }
             }
         }
+
+        if (g_targetAccessGroup.length == 0) {
+            g_targetAccessGroup = [baseAG copy];
+            g_agIsWildcard = [baseAG hasSuffix:@".*"];
+        }
+        mlf_log(@"AG_CHOSEN ag=%@ wildcard=%d specific=%d",
+                g_targetAccessGroup, g_agIsWildcard ? 1 : 0, g_specificAGConfirmed ? 1 : 0);
     });
     return g_targetAccessGroup;
 }
 
-static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict) {
+// --- Keychain dictionary rewriting ---------------------------------------
+// isQuery       : the dictionary is a search query (CopyMatching/Update query/Delete)
+// allowAGInsert : the access group may be filled in when the caller left it out
+//                 (search query, or the attributes handed to SecItemAdd)
+// outAddedSkip  : set when kSecUseAuthenticationUISkip was added, so the caller can
+//                 retry without it if the platform rejects the key
+static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, BOOL allowAGInsert, BOOL *outAddedSkip) {
+    if (outAddedSkip) *outAddedSkip = NO;
     if (!dict) return NULL;
     NSMutableDictionary *m = [(__bridge NSDictionary *)dict mutableCopy];
-    // Preserve kSecAttrService (PoppiPudding method: never overwrite Service!)
-    // Dynamically rewrite kSecAttrAccessGroup if present or needed
+
+    // Isolation: point every call at this app's own drawer. A concrete group is written
+    // in even when the caller left kSecAttrAccessGroup out, so a bare
+    // "class=genp, service=(none)" search can no longer reach another copy's items.
+    // A wildcard pattern cannot be used to store items, so in that fallback only an
+    // explicit group is replaced (previous behaviour).
     NSString *ag = getDynamicAccessGroup();
-    if (ag && m[(__bridge id)kSecAttrAccessGroup]) {
-        m[(__bridge id)kSecAttrAccessGroup] = ag;
+    if (ag.length > 0) {
+        id existing = m[(__bridge id)kSecAttrAccessGroup];
+        if (!g_agIsWildcard) {
+            if (allowAGInsert || existing != nil) {
+                m[(__bridge id)kSecAttrAccessGroup] = ag;
+            }
+        } else if (existing != nil) {
+            m[(__bridge id)kSecAttrAccessGroup] = ag;
+        }
     }
+
+    // Safety net against the "암호 입력" prompt: when the caller asked for no prompt,
+    // no access control and no authentication UI policy, skip items that would need
+    // interactive authentication instead of letting the system raise the dialog.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL hasPrompt = m[(__bridge id)kSecUseOperationPrompt] != nil;
+#pragma clang diagnostic pop
+    BOOL hasAC = m[(__bridge id)kSecAttrAccessControl] != nil;
+    BOOL hasAuthUI = m[(__bridge id)kSecUseAuthenticationUI] != nil;
+    if (isQuery && !hasPrompt && !hasAC && !hasAuthUI) {
+        m[(__bridge id)kSecUseAuthenticationUI] = (__bridge id)kSecUseAuthenticationUISkip;
+        if (outAddedSkip) *outAddedSkip = YES;
+    }
+
     // Sideloaded apps have no iCloud keychain entitlement, so a query carrying
     // kSecAttrSynchronizable triggers a sync-access failure (password popup / error).
     // Drop it so the item is stored/queried as a local (non-synchronizable) keychain item.
@@ -143,7 +280,7 @@ static void mlf_log_keychain_call(NSString *fn, CFDictionaryRef original, CFDict
 }
 
 OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
-    CFDictionaryRef fixed = rewriteKeychainDict(attributes);
+    CFDictionaryRef fixed = rewriteKeychainDict(attributes, NO, YES, NULL);
     OSStatus st = SecItemAdd(fixed ? fixed : attributes, result);
     mlf_log_keychain_call(@"SecItemAdd", attributes, fixed, st);
     if (fixed) CFRelease(fixed);
@@ -151,17 +288,34 @@ OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
 }
 
 OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-    CFDictionaryRef fixed = rewriteKeychainDict(query);
+    BOOL addedSkip = NO;
+    CFDictionaryRef fixed = rewriteKeychainDict(query, YES, YES, &addedSkip);
     OSStatus st = SecItemCopyMatching(fixed ? fixed : query, result);
+    if (st == errSecParam && addedSkip && (result == NULL || *result == NULL)) {
+        // Never let the extra key itself break a lookup.
+        CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
+        st = SecItemCopyMatching(retry ? retry : query, result);
+        mlf_log(@"SecItemCopyMatching retry without auth UI skip st=%ld", (long)st);
+        if (retry) CFRelease(retry);
+    }
     mlf_log_keychain_call(@"SecItemCopyMatching", query, fixed, st);
     if (fixed) CFRelease(fixed);
     return st;
 }
 
 OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
-    CFDictionaryRef fixedQ = rewriteKeychainDict(query);
-    CFDictionaryRef fixedA = rewriteKeychainDict(attributesToUpdate);
+    BOOL addedSkip = NO;
+    CFDictionaryRef fixedQ = rewriteKeychainDict(query, YES, YES, &addedSkip);
+    CFDictionaryRef fixedA = rewriteKeychainDict(attributesToUpdate, NO, NO, NULL);
     OSStatus st = SecItemUpdate(fixedQ ? fixedQ : query, fixedA ? fixedA : attributesToUpdate);
+    if (st == errSecParam && addedSkip) {
+        // kSecUseAuthenticationUISkip is documented for matching only; if this OS
+        // rejects it here, run the update exactly as before rather than fail it.
+        CFDictionaryRef retryQ = rewriteKeychainDict(query, NO, YES, NULL);
+        st = SecItemUpdate(retryQ ? retryQ : query, fixedA ? fixedA : attributesToUpdate);
+        mlf_log(@"SecItemUpdate retry without auth UI skip st=%ld", (long)st);
+        if (retryQ) CFRelease(retryQ);
+    }
     mlf_log_keychain_call(@"SecItemUpdate", query, fixedQ, st);
     if (fixedQ) CFRelease(fixedQ);
     if (fixedA) CFRelease(fixedA);
@@ -169,8 +323,15 @@ OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesT
 }
 
 OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
-    CFDictionaryRef fixed = rewriteKeychainDict(query);
+    BOOL addedSkip = NO;
+    CFDictionaryRef fixed = rewriteKeychainDict(query, YES, YES, &addedSkip);
     OSStatus st = SecItemDelete(fixed ? fixed : query);
+    if (st == errSecParam && addedSkip) {
+        CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
+        st = SecItemDelete(retry ? retry : query);
+        mlf_log(@"SecItemDelete retry without auth UI skip st=%ld", (long)st);
+        if (retry) CFRelease(retry);
+    }
     mlf_log_keychain_call(@"SecItemDelete", query, fixed, st);
     if (fixed) CFRelease(fixed);
     return st;
@@ -225,119 +386,6 @@ DYLD_INTERPOSE(hooked_dlsym, dlsym)
 }
 @end
 
-// --- Lazy framework hooks -------------------------------------------------
-// StoreKit, LocalAuthentication and AuthenticationServices are not linked by this
-// dylib and may only be loaded after launch (LINE pulls them in lazily), so every
-// replacement lives in an NSObject category and is swizzled onto the real class by
-// selector name via NSClassFromString + objc runtime only.
-
-@interface NSObject (MultiLineFixPaymentQueue)
-@end
-
-@implementation NSObject (MultiLineFixPaymentQueue)
-// Restoring purchases on a sideloaded bundle raises the App Store sign-in prompt.
-// Log and drop the request; LINE keeps running without it.
-- (void)mlf_restoreCompletedTransactions {
-    mlf_log(@"BLOCKED SKPaymentQueue restore");
-}
-
-- (void)mlf_restoreCompletedTransactionsWithApplicationUsername:(id)username {
-    mlf_log(@"BLOCKED SKPaymentQueue restore");
-}
-
-// Observing the queue is harmless (no prompt) and needed for normal revenue flows,
-// so only log it and pass through to the original implementation.
-- (void)mlf_addTransactionObserver:(id)observer {
-    mlf_log(@"SKPaymentQueue addTransactionObserver");
-    ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(mlf_addTransactionObserver:), observer);
-}
-@end
-
-@interface NSObject (MultiLineFixLocalAuth)
-@end
-
-@implementation NSObject (MultiLineFixLocalAuth)
-- (void)mlf_evaluatePolicy:(long)policy localizedReason:(id)reason reply:(id)reply {
-    mlf_log(@"LAContext evaluatePolicy reason=%@", [reason isKindOfClass:[NSString class]] ? reason : @"(none)");
-    ((void (*)(id, SEL, long, id, id))objc_msgSend)(self, @selector(mlf_evaluatePolicy:localizedReason:reply:), policy, reason, reply);
-}
-@end
-
-@interface NSObject (MultiLineFixAppleSignIn)
-@end
-
-@implementation NSObject (MultiLineFixAppleSignIn)
-- (void)mlf_performRequests {
-    mlf_log(@"ASAuthorizationController performRequests");
-    ((void (*)(id, SEL))objc_msgSend)(self, @selector(mlf_performRequests));
-}
-@end
-
-// Duplicate-swizzle guards, one per framework hook.
-static BOOL g_paymentQueueHooked = NO;
-static BOOL g_localAuthHooked = NO;
-static BOOL g_appleSignInHooked = NO;
-
-static void mlf_swizzleIfNeeded(NSString *className, NSString *replacementName, BOOL *flag) {
-    if (*flag) return;
-    Class cls = NSClassFromString(className);
-    if (!cls) return;
-    SEL originalSel = NSSelectorFromString(replacementName);
-    // The replacement also uses the mlf_ selector name; strip the prefix to get the original.
-    NSString *origName = [replacementName hasPrefix:@"mlf_"] ? [replacementName substringFromIndex:4] : replacementName;
-    SEL realSel = NSSelectorFromString(origName);
-    Method r1 = class_getInstanceMethod(cls, realSel);
-    Method r2 = class_getInstanceMethod(cls, originalSel);
-    if (r1 && r2) {
-        method_exchangeImplementations(r1, r2);
-        *flag = YES;
-    }
-}
-
-static void hookLazyFrameworksIfNeeded(void) {
-    @synchronized([NSProcessInfo processInfo]) {
-        if (!g_paymentQueueHooked) {
-            Class pq = NSClassFromString(@"SKPaymentQueue");
-            if (pq) {
-                BOOL hookedAll = YES;
-                Method a1 = class_getInstanceMethod(pq, @selector(restoreCompletedTransactions));
-                Method a2 = class_getInstanceMethod(pq, NSSelectorFromString(@"mlf_restoreCompletedTransactions"));
-                if (a1 && a2) method_exchangeImplementations(a1, a2); else hookedAll = NO;
-
-                SEL uSel = NSSelectorFromString(@"restoreCompletedTransactionsWithApplicationUsername:");
-                Method b1 = class_getInstanceMethod(pq, uSel);
-                Method b2 = class_getInstanceMethod(pq, NSSelectorFromString(@"mlf_restoreCompletedTransactionsWithApplicationUsername:"));
-                if (b1 && b2) method_exchangeImplementations(b1, b2);
-
-                Method c1 = class_getInstanceMethod(pq, @selector(addTransactionObserver:));
-                Method c2 = class_getInstanceMethod(pq, NSSelectorFromString(@"mlf_addTransactionObserver:"));
-                if (c1 && c2) method_exchangeImplementations(c1, c2);
-
-                if (hookedAll) g_paymentQueueHooked = YES;
-            }
-        }
-        if (!g_localAuthHooked) {
-            mlf_swizzleIfNeeded(@"LAContext", @"mlf_evaluatePolicy:localizedReason:reply:", &g_localAuthHooked);
-        }
-        if (!g_appleSignInHooked) {
-            mlf_swizzleIfNeeded(@"ASAuthorizationController", @"mlf_performRequests", &g_appleSignInHooked);
-        }
-    }
-}
-
-// A later dlopen (StoreKit / LocalAuthentication / AuthenticationServices) is the other
-// way the classes arrive. dyld does not interpose calls made from the interposing image
-// itself, so the dlopen below is the real one.
-void *hooked_dlopen(const char *path, int mode) {
-    void *res = dlopen(path, mode);
-    if (res) {
-        hookLazyFrameworksIfNeeded();
-    }
-    return res;
-}
-
-DYLD_INTERPOSE(hooked_dlopen, dlopen)
-
 @interface INVocabulary (MultiLineFix)
 @end
 
@@ -349,7 +397,7 @@ DYLD_INTERPOSE(hooked_dlopen, dlopen)
 
 __attribute__((constructor))
 static void MultiLineFixInit(void) {
-    // Initialize dynamic TeamID access group probe and open the diagnostic log.
+    // Resolve this app's keychain drawer before anything else and open the log.
     getDynamicAccessGroup();
     mlf_log(@"=== LAUNCH bundle=%@ ag=%@ ===", [[NSBundle mainBundle] bundleIdentifier], getDynamicAccessGroup());
 
@@ -358,25 +406,6 @@ static void MultiLineFixInit(void) {
     Method m1 = class_getInstanceMethod(fmClass, @selector(containerURLForSecurityApplicationGroupIdentifier:));
     Method m2 = class_getInstanceMethod(fmClass, @selector(mlf_containerURLForSecurityApplicationGroupIdentifier:));
     if (m1 && m2) method_exchangeImplementations(m1, m2);
-
-    // Hook lazily loaded StoreKit / LocalAuthentication / AuthenticationServices.
-    // Try now, then again on later dlopen and on app lifecycle events in case a
-    // framework is only loaded after launch.
-    hookLazyFrameworksIfNeeded();
-    {
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        void (^relaunchHookBlock)(NSNotification *) = ^(NSNotification *note) {
-            hookLazyFrameworksIfNeeded();
-        };
-        [nc addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
-                        object:nil
-                         queue:nil
-                    usingBlock:relaunchHookBlock];
-        [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification"
-                        object:nil
-                         queue:nil
-                    usingBlock:relaunchHookBlock];
-    }
 
     // Swizzle INVocabulary setVocabularyStrings:ofType:
     Class invClass = [INVocabulary class];
