@@ -4,7 +4,6 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #include <string.h>
-#include <stdarg.h>
 
 // DYLD_INTERPOSE macro for pure non-jailbreak C function hooking
 #define DYLD_INTERPOSE(_replacement, _replacee) \
@@ -21,55 +20,6 @@ static NSString *g_baseAccessGroup = nil;
 static NSString *g_targetAccessGroup = nil;
 static BOOL g_agIsWildcard = NO;
 static BOOL g_specificAGConfirmed = NO;
-
-// --- Diagnostic log -------------------------------------------------------
-// Writes to <Documents>/mlf_log.txt so the log is reachable from the Files app
-// (UIFileSharingEnabled is set by run_line.ps1). Rotates (truncates) past 100KB.
-// Must never log secrets: callers pass metadata only.
-static void mlf_log(NSString *fmt, ...) {
-    static __thread BOOL inLog = NO;
-    if (inLog) return;
-    inLog = YES;
-    @autoreleasepool {
-        va_list ap;
-        va_start(ap, fmt);
-        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-        va_end(ap);
-        @synchronized ([NSProcessInfo processInfo]) {
-            NSString *docDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-            if (docDir.length > 0) {
-                NSString *path = [docDir stringByAppendingPathComponent:@"mlf_log.txt"];
-                NSFileManager *fm = [NSFileManager defaultManager];
-                NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
-                if (attrs && [attrs[NSFileSize] unsignedLongLongValue] > (100ULL * 1024ULL)) {
-                    [fm removeItemAtPath:path error:NULL];
-                    attrs = nil;
-                }
-                static NSDateFormatter *df = nil;
-                if (!df) {
-                    df = [[NSDateFormatter alloc] init];
-                    df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
-                }
-                NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], body];
-                NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-                if (!attrs) {
-                    [data writeToFile:path atomically:NO];
-                } else {
-                    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-                    if (fh) {
-                        @try {
-                            [fh seekToEndOfFile];
-                            [fh writeData:data];
-                        } @finally {
-                            [fh closeFile];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    inLog = NO;
-}
 
 // --- LINE internal URL scheme redirection ---------------------------------
 // run_line.ps1 renames the app's own "line" schemes in Info.plist so several copies can
@@ -88,10 +38,8 @@ static void mlf_resolveLineSchemes(void) {
     g_lineSchemesResolved = YES;
 
     id types = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
-    if (![types isKindOfClass:[NSArray class]]) {
-        mlf_log(@"URLSCHEME no CFBundleURLTypes");
-        return;
-    }
+    if (![types isKindOfClass:[NSArray class]]) return;
+
     for (id type in (NSArray *)types) {
         if (![type isKindOfClass:[NSDictionary class]]) continue;
         id schemes = ((NSDictionary *)type)[@"CFBundleURLSchemes"];
@@ -118,10 +66,6 @@ static void mlf_resolveLineSchemes(void) {
             }
         }
     }
-    mlf_log(@"URLSCHEME line=%@ lmtg=%@ auth=%@",
-            g_myLineScheme ?: @"(none)",
-            g_myLineLmtgScheme ?: @"(none)",
-            g_myLineAuthScheme ?: @"(none)");
 }
 
 // Returns url untouched unless it carries one of the bare LINE schemes this build had
@@ -147,10 +91,7 @@ static NSURL *rewriteLineURL(NSURL *url) {
     if (components) {
         components.scheme = target;
         NSURL *rewritten = [components URL];
-        if (rewritten) {
-            mlf_log(@"URLREWRITE %@:// -> %@://", scheme, target);
-            return rewritten;
-        }
+        if (rewritten) return rewritten;
     }
     // NSURLComponents rejects a few odd strings; splice the scheme by hand then.
     NSString *absolute = [url absoluteString];
@@ -159,10 +100,7 @@ static NSURL *rewriteLineURL(NSURL *url) {
         NSString *spliced = [[target stringByAppendingString:@":"]
                              stringByAppendingString:[absolute substringFromIndex:NSMaxRange(colon)]];
         NSURL *fallback = [NSURL URLWithString:spliced];
-        if (fallback) {
-            mlf_log(@"URLREWRITE %@:// -> %@:// (fallback)", scheme, target);
-            return fallback;
-        }
+        if (fallback) return fallback;
     }
     return url;
 }
@@ -176,12 +114,9 @@ static BOOL g_urlHooksInstalled = NO;
 static void mlf_installURLHooks(void) {
     if (g_urlHooksInstalled) return;
     Class appClass = NSClassFromString(@"UIApplication");
-    if (!appClass) {
-        // UIKit is linked by the main binary, so this is only a timing guard; the
-        // launch notification retries once.
-        mlf_log(@"URLHOOK UIApplication not loaded yet");
-        return;
-    }
+    // UIKit is linked by the main binary, so a missing class is only a timing guard;
+    // the launch notification retries once.
+    if (!appClass) return;
 
     SEL canOpenSel = NSSelectorFromString(@"canOpenURL:");
     Method canOpen = class_getInstanceMethod(appClass, canOpenSel);
@@ -223,10 +158,6 @@ static void mlf_installURLHooks(void) {
     }
 
     g_urlHooksInstalled = YES;
-    mlf_log(@"URLHOOK installed canOpenURL=%d openURL=%d openURL:options:=%d",
-            g_origCanOpenURL != NULL ? 1 : 0,
-            g_origOpenURL != NULL ? 1 : 0,
-            g_origOpenURLWithOptions != NULL ? 1 : 0);
 }
 
 // --- Access group discovery ----------------------------------------------
@@ -288,11 +219,10 @@ static OSStatus mlf_probeWrite(NSString *account, NSString *service, NSString *a
 }
 
 // Reads (or creates then reads) a probe item and returns the group it landed in.
-static NSString *mlf_probeAccessGroup(NSString *account, NSString *service, NSString *requestedAG, OSStatus *outStatus) {
+static NSString *mlf_probeAccessGroup(NSString *account, NSString *service, NSString *requestedAG) {
     NSString *ag = mlf_probeReadAG(account, service, requestedAG);
-    OSStatus st = errSecSuccess;
     if (!ag) {
-        st = mlf_probeWrite(account, service, requestedAG);
+        OSStatus st = mlf_probeWrite(account, service, requestedAG);
         if (st == errSecSuccess) {
             ag = mlf_probeReadAG(account, service, requestedAG);
             if (!ag) {
@@ -302,21 +232,16 @@ static NSString *mlf_probeAccessGroup(NSString *account, NSString *service, NSSt
             }
         }
     }
-    if (outStatus) *outStatus = st;
     return ag;
 }
 
 static NSString *getDynamicAccessGroup(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        OSStatus baseStatus = errSecSuccess;
         NSString *baseAG = mlf_probeAccessGroup(@"MultiLineFix_TeamID_Probe",
                                                 @"MultiLineFix_Probe_Service",
-                                                nil, &baseStatus);
-        if (baseAG.length == 0) {
-            mlf_log(@"AG_PROBE base failed st=%ld", (long)baseStatus);
-            return;
-        }
+                                                nil);
+        if (baseAG.length == 0) return;
         g_baseAccessGroup = [baseAG copy];
 
         NSRange dot = [baseAG rangeOfString:@"."];
@@ -328,22 +253,17 @@ static NSString *getDynamicAccessGroup(void) {
             NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
             if (bundleID.length > 0) {
                 NSString *specificAG = [g_teamIDPrefix stringByAppendingString:bundleID];
-                OSStatus specificStatus = errSecSuccess;
                 NSString *landedAG = mlf_probeAccessGroup(@"MultiLineFix_AG_Probe",
                                                           @"MultiLineFix_AG_Probe_Service",
-                                                          specificAG, &specificStatus);
+                                                          specificAG);
                 if (landedAG.length > 0) {
                     g_targetAccessGroup = [landedAG copy];
                     g_agIsWildcard = NO;
                     g_specificAGConfirmed = YES;
-                    mlf_log(@"AG_PROBE base=%@ specific=%@ landed=%@ st=%ld OK",
-                            baseAG, specificAG, landedAG, (long)specificStatus);
                 } else {
                     g_targetAccessGroup = [baseAG copy];
                     g_agIsWildcard = YES;
                     g_specificAGConfirmed = NO;
-                    mlf_log(@"AG_PROBE base=%@ specific=%@ st=%ld FAILED fallback=base",
-                            baseAG, specificAG, (long)specificStatus);
                 }
             }
         }
@@ -352,8 +272,6 @@ static NSString *getDynamicAccessGroup(void) {
             g_targetAccessGroup = [baseAG copy];
             g_agIsWildcard = [baseAG hasSuffix:@".*"];
         }
-        mlf_log(@"AG_CHOSEN ag=%@ wildcard=%d specific=%d",
-                g_targetAccessGroup, g_agIsWildcard ? 1 : 0, g_specificAGConfirmed ? 1 : 0);
     });
     return g_targetAccessGroup;
 }
@@ -407,40 +325,9 @@ static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, B
     return (__bridge_retained CFDictionaryRef)m;
 }
 
-// --- Keychain call logging ------------------------------------------------
-// Logs only metadata (class / service / access group / presence flags), never
-// kSecValueData or other secret payloads.
-static NSString *mlf_access_group_str(NSDictionary *d) {
-    id ag = d[(__bridge id)kSecAttrAccessGroup];
-    if ([ag isKindOfClass:[NSString class]] && [ag length] > 0) return ag;
-    return @"(none)";
-}
-
-static void mlf_log_keychain_call(NSString *fn, CFDictionaryRef original, CFDictionaryRef rewritten, OSStatus st) {
-    NSDictionary *orig = original ? (__bridge NSDictionary *)original : @{};
-    NSDictionary *rw = rewritten ? (__bridge NSDictionary *)rewritten : orig;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    BOOL hasPrompt = orig[(__bridge id)kSecUseOperationPrompt] != nil;
-#pragma clang diagnostic pop
-    BOOL hasAC = orig[(__bridge id)kSecAttrAccessControl] != nil;
-    BOOL hasAuthUI = orig[(__bridge id)kSecUseAuthenticationUI] != nil;
-    BOOL failed = (st != errSecSuccess && st != errSecItemNotFound);
-    if (!failed && !hasPrompt && !hasAC && !hasAuthUI) return;
-    id cls = orig[(__bridge id)kSecClass];
-    id svc = orig[(__bridge id)kSecAttrService];
-    mlf_log(@"%@ st=%ld class=%@ service=%@ ag=%@->%@ hasPrompt=%d hasAC=%d hasAuthUI=%d",
-            fn, (long)st,
-            [cls isKindOfClass:[NSString class]] ? cls : @"(none)",
-            [svc isKindOfClass:[NSString class]] ? svc : @"(none)",
-            mlf_access_group_str(orig), mlf_access_group_str(rw),
-            hasPrompt ? 1 : 0, hasAC ? 1 : 0, hasAuthUI ? 1 : 0);
-}
-
 OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     CFDictionaryRef fixed = rewriteKeychainDict(attributes, NO, YES, NULL);
     OSStatus st = SecItemAdd(fixed ? fixed : attributes, result);
-    mlf_log_keychain_call(@"SecItemAdd", attributes, fixed, st);
     if (fixed) CFRelease(fixed);
     return st;
 }
@@ -453,10 +340,8 @@ OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
         // Never let the extra key itself break a lookup.
         CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
         st = SecItemCopyMatching(retry ? retry : query, result);
-        mlf_log(@"SecItemCopyMatching retry without auth UI skip st=%ld", (long)st);
         if (retry) CFRelease(retry);
     }
-    mlf_log_keychain_call(@"SecItemCopyMatching", query, fixed, st);
     if (fixed) CFRelease(fixed);
     return st;
 }
@@ -471,10 +356,8 @@ OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesT
         // rejects it here, run the update exactly as before rather than fail it.
         CFDictionaryRef retryQ = rewriteKeychainDict(query, NO, YES, NULL);
         st = SecItemUpdate(retryQ ? retryQ : query, fixedA ? fixedA : attributesToUpdate);
-        mlf_log(@"SecItemUpdate retry without auth UI skip st=%ld", (long)st);
         if (retryQ) CFRelease(retryQ);
     }
-    mlf_log_keychain_call(@"SecItemUpdate", query, fixedQ, st);
     if (fixedQ) CFRelease(fixedQ);
     if (fixedA) CFRelease(fixedA);
     return st;
@@ -487,10 +370,8 @@ OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
     if (st == errSecParam && addedSkip) {
         CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
         st = SecItemDelete(retry ? retry : query);
-        mlf_log(@"SecItemDelete retry without auth UI skip st=%ld", (long)st);
         if (retry) CFRelease(retry);
     }
-    mlf_log_keychain_call(@"SecItemDelete", query, fixed, st);
     if (fixed) CFRelease(fixed);
     return st;
 }
@@ -555,9 +436,8 @@ DYLD_INTERPOSE(hooked_dlsym, dlsym)
 
 __attribute__((constructor))
 static void MultiLineFixInit(void) {
-    // Resolve this app's keychain drawer before anything else and open the log.
+    // Resolve this app's keychain drawer before anything else.
     getDynamicAccessGroup();
-    mlf_log(@"=== LAUNCH bundle=%@ ag=%@ ===", [[NSBundle mainBundle] bundleIdentifier], getDynamicAccessGroup());
 
     // LINE's sticker / theme / official-account deep links keep using line://, which
     // this build no longer registers; point them at the renamed schemes.
