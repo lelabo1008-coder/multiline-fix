@@ -124,7 +124,10 @@ static NSString *mlf_access_group_str(NSDictionary *d) {
 static void mlf_log_keychain_call(NSString *fn, CFDictionaryRef original, CFDictionaryRef rewritten, OSStatus st) {
     NSDictionary *orig = original ? (__bridge NSDictionary *)original : @{};
     NSDictionary *rw = rewritten ? (__bridge NSDictionary *)rewritten : orig;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     BOOL hasPrompt = orig[(__bridge id)kSecUseOperationPrompt] != nil;
+#pragma clang diagnostic pop
     BOOL hasAC = orig[(__bridge id)kSecAttrAccessControl] != nil;
     BOOL hasAuthUI = orig[(__bridge id)kSecUseAuthenticationUI] != nil;
     BOOL failed = (st != errSecSuccess && st != errSecItemNotFound);
@@ -210,7 +213,7 @@ DYLD_INTERPOSE(hooked_dlsym, dlsym)
     NSURL *orig = [self mlf_containerURLForSecurityApplicationGroupIdentifier:groupIdentifier];
     if (orig) return orig;
 
-    NSArray<NSURL *> *libs = [self URLsForDirectory:NLibraryDirectory inDomains:NSUserDomainMask];
+    NSArray<NSURL *> *libs = [self URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask];
     if (libs.count == 0) return nil;
 
     NSString *safeName = groupIdentifier.length > 0 ? groupIdentifier : @"default.group";
