@@ -148,19 +148,59 @@ DYLD_INTERPOSE(hooked_dlsym, dlsym)
 // Replacement for -[SKReceiptRefreshRequest start]. The original asks the system for a
 // fresh App Store receipt, which on a sideloaded bundle shows the "Enter password for
 // 'LINE{N}'" sign-in prompt. Answer the request as failed instead so LINE carries on
-// without the popup.
+// without the popup. The isKindOfClass guard keeps other SKRequest subclasses (such as
+// SKProductsRequest) on their real -start.
 - (void)mlf_receiptStart {
-    if ([self respondsToSelector:@selector(delegate)]) {
-        id del = ((id (*)(id, SEL))objc_msgSend)(self, @selector(delegate));
+    Class receiptCls = NSClassFromString(@"SKReceiptRefreshRequest");
+    if (receiptCls && [self isKindOfClass:receiptCls]) {
+        id del = nil;
+        if ([self respondsToSelector:@selector(delegate)]) {
+            del = ((id (*)(id, SEL))objc_msgSend)(self, @selector(delegate));
+        }
         if (del && [del respondsToSelector:@selector(request:didFailWithError:)]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSError *err = [NSError errorWithDomain:@"SKErrorDomain" code:0 userInfo:nil];
                 ((void (*)(id, SEL, id, id))objc_msgSend)(del, @selector(request:didFailWithError:), self, err);
             });
         }
+        return;
     }
+    // Not a receipt refresh request: call through to the original -start.
+    [self mlf_receiptStart];
 }
 @end
+
+// StoreKit is not linked by this dylib and may only be loaded later (LINE pulls it in
+// lazily), so the receipt swizzle is deferred: it runs once, whenever the class first
+// becomes resolvable.
+static BOOL g_storeKitHooked = NO;
+
+static void hookStoreKitIfNeeded(void) {
+    @synchronized([NSProcessInfo processInfo]) {
+        if (g_storeKitHooked) return;
+        Class skClass = NSClassFromString(@"SKReceiptRefreshRequest");
+        if (!skClass) return;
+        Method r1 = class_getInstanceMethod(skClass, @selector(start));
+        Method r2 = class_getInstanceMethod(skClass, @selector(mlf_receiptStart));
+        if (r1 && r2) {
+            method_exchangeImplementations(r1, r2);
+            g_storeKitHooked = YES;
+        }
+    }
+}
+
+// A later dlopen (StoreKit/MobileStore) is the other way the class arrives. dyld does not
+// interpose calls made from the interposing image itself, so the dlopen below is the real
+// one.
+void *hooked_dlopen(const char *path, int mode) {
+    void *res = dlopen(path, mode);
+    if (res && !g_storeKitHooked) {
+        hookStoreKitIfNeeded();
+    }
+    return res;
+}
+
+DYLD_INTERPOSE(hooked_dlopen, dlopen)
 
 @interface INVocabulary (MultiLineFix)
 @end
@@ -182,12 +222,23 @@ static void MultiLineFixInit(void) {
     Method m2 = class_getInstanceMethod(fmClass, @selector(mlf_containerURLForSecurityApplicationGroupIdentifier:));
     if (m1 && m2) method_exchangeImplementations(m1, m2);
 
-    // Swizzle SKReceiptRefreshRequest -start so the receipt refresh prompt never appears:
-    Class skClass = NSClassFromString(@"SKReceiptRefreshRequest");
-    if (skClass) {
-        Method r1 = class_getInstanceMethod(skClass, @selector(start));
-        Method r2 = class_getInstanceMethod(skClass, @selector(mlf_receiptStart));
-        if (r1 && r2) method_exchangeImplementations(r1, r2);
+    // Swizzle SKReceiptRefreshRequest -start so the receipt refresh prompt never appears.
+    // Try now, then again on later dlopen and app lifecycle events in case StoreKit is
+    // only loaded after launch.
+    hookStoreKitIfNeeded();
+    {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        void (^relaunchHookBlock)(NSNotification *) = ^(NSNotification *note) {
+            hookStoreKitIfNeeded();
+        };
+        [nc addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:relaunchHookBlock];
+        [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:relaunchHookBlock];
     }
 
     // Swizzle INVocabulary setVocabularyStrings:ofType:
