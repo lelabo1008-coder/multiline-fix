@@ -71,6 +71,164 @@ static void mlf_log(NSString *fmt, ...) {
     inLog = NO;
 }
 
+// --- LINE internal URL scheme redirection ---------------------------------
+// run_line.ps1 renames the app's own "line" schemes in Info.plist so several copies can
+// live side by side: line -> line2, line-lmtg -> line-lmtg2, lineauth2 -> lineauth22.
+// LINE's own code still asks for "line://...", and the bare schemes are no longer in
+// CFBundleURLTypes / LSApplicationQueriesSchemes, so canOpenURL: answers NO and the
+// sticker / theme / official-account buttons on the home tab do nothing. Read which
+// schemes this build actually registered and point the outgoing URLs at them.
+static NSString *g_myLineScheme = nil;       // line<N>
+static NSString *g_myLineLmtgScheme = nil;   // line-lmtg<N>
+static NSString *g_myLineAuthScheme = nil;   // lineauth2<N>
+static BOOL g_lineSchemesResolved = NO;
+
+static void mlf_resolveLineSchemes(void) {
+    if (g_lineSchemesResolved) return;
+    g_lineSchemesResolved = YES;
+
+    id types = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
+    if (![types isKindOfClass:[NSArray class]]) {
+        mlf_log(@"URLSCHEME no CFBundleURLTypes");
+        return;
+    }
+    for (id type in (NSArray *)types) {
+        if (![type isKindOfClass:[NSDictionary class]]) continue;
+        id schemes = ((NSDictionary *)type)[@"CFBundleURLSchemes"];
+        if (![schemes isKindOfClass:[NSArray class]]) continue;
+        for (id item in (NSArray *)schemes) {
+            if (![item isKindOfClass:[NSString class]]) continue;
+            NSString *scheme = [(NSString *)item lowercaseString];
+            if (scheme.length == 0) continue;
+            if ([scheme hasPrefix:@"line-lmtg"]) {
+                if (!g_myLineLmtgScheme) g_myLineLmtgScheme = [scheme copy];
+            } else if ([scheme hasPrefix:@"lineauth2"]) {
+                if (!g_myLineAuthScheme) g_myLineAuthScheme = [scheme copy];
+            } else if ([scheme hasPrefix:@"line"]) {
+                // Only the copy marker counts: line2, line3, line100. A bare "line" is
+                // the original app, and anything else (line3rdp...) needs no redirect.
+                NSString *rest = [scheme substringFromIndex:4];
+                if (rest.length == 0) continue;
+                BOOL allDigits = YES;
+                for (NSUInteger i = 0; i < rest.length; i++) {
+                    unichar c = [rest characterAtIndex:i];
+                    if (c < '0' || c > '9') { allDigits = NO; break; }
+                }
+                if (allDigits && !g_myLineScheme) g_myLineScheme = [scheme copy];
+            }
+        }
+    }
+    mlf_log(@"URLSCHEME line=%@ lmtg=%@ auth=%@",
+            g_myLineScheme ?: @"(none)",
+            g_myLineLmtgScheme ?: @"(none)",
+            g_myLineAuthScheme ?: @"(none)");
+}
+
+// Returns url untouched unless it carries one of the bare LINE schemes this build had
+// to rename, in which case the scheme is swapped for the registered one.
+static NSURL *rewriteLineURL(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) return url;
+    mlf_resolveLineSchemes();
+
+    NSString *scheme = [[url scheme] lowercaseString];
+    if (scheme.length == 0) return url;
+
+    NSString *target = nil;
+    if ([scheme isEqualToString:@"line"]) {
+        target = g_myLineScheme;
+    } else if ([scheme isEqualToString:@"line-lmtg"]) {
+        target = g_myLineLmtgScheme;
+    } else if ([scheme isEqualToString:@"lineauth2"]) {
+        target = g_myLineAuthScheme;
+    }
+    if (target.length == 0 || [target isEqualToString:scheme]) return url;
+
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (components) {
+        components.scheme = target;
+        NSURL *rewritten = [components URL];
+        if (rewritten) {
+            mlf_log(@"URLREWRITE %@:// -> %@://", scheme, target);
+            return rewritten;
+        }
+    }
+    // NSURLComponents rejects a few odd strings; splice the scheme by hand then.
+    NSString *absolute = [url absoluteString];
+    NSRange colon = [absolute rangeOfString:@":"];
+    if (colon.location != NSNotFound) {
+        NSString *spliced = [[target stringByAppendingString:@":"]
+                             stringByAppendingString:[absolute substringFromIndex:NSMaxRange(colon)]];
+        NSURL *fallback = [NSURL URLWithString:spliced];
+        if (fallback) {
+            mlf_log(@"URLREWRITE %@:// -> %@:// (fallback)", scheme, target);
+            return fallback;
+        }
+    }
+    return url;
+}
+
+// UIApplication is reached through NSClassFromString so this dylib needs no UIKit link.
+static IMP g_origCanOpenURL = NULL;
+static IMP g_origOpenURL = NULL;
+static IMP g_origOpenURLWithOptions = NULL;
+static BOOL g_urlHooksInstalled = NO;
+
+static void mlf_installURLHooks(void) {
+    if (g_urlHooksInstalled) return;
+    Class appClass = NSClassFromString(@"UIApplication");
+    if (!appClass) {
+        // UIKit is linked by the main binary, so this is only a timing guard; the
+        // launch notification retries once.
+        mlf_log(@"URLHOOK UIApplication not loaded yet");
+        return;
+    }
+
+    SEL canOpenSel = NSSelectorFromString(@"canOpenURL:");
+    Method canOpen = class_getInstanceMethod(appClass, canOpenSel);
+    if (canOpen) {
+        IMP replacement = imp_implementationWithBlock(^BOOL(id app, NSURL *url) {
+            NSURL *rewritten = rewriteLineURL(url);
+            IMP original = g_origCanOpenURL;
+            if (!original) return NO;
+            return ((BOOL (*)(id, SEL, NSURL *))original)(app, canOpenSel, rewritten);
+        });
+        g_origCanOpenURL = method_setImplementation(canOpen, replacement);
+    }
+
+    SEL openSel = NSSelectorFromString(@"openURL:");
+    Method open = class_getInstanceMethod(appClass, openSel);
+    if (open) {
+        IMP replacement = imp_implementationWithBlock(^BOOL(id app, NSURL *url) {
+            NSURL *rewritten = rewriteLineURL(url);
+            IMP original = g_origOpenURL;
+            if (!original) return NO;
+            return ((BOOL (*)(id, SEL, NSURL *))original)(app, openSel, rewritten);
+        });
+        g_origOpenURL = method_setImplementation(open, replacement);
+    }
+
+    SEL openOptionsSel = NSSelectorFromString(@"openURL:options:completionHandler:");
+    Method openOptions = class_getInstanceMethod(appClass, openOptionsSel);
+    if (openOptions) {
+        IMP replacement = imp_implementationWithBlock(^void(id app, NSURL *url, NSDictionary *options, void (^completion)(BOOL)) {
+            NSURL *rewritten = rewriteLineURL(url);
+            IMP original = g_origOpenURLWithOptions;
+            if (!original) {
+                if (completion) completion(NO);
+                return;
+            }
+            ((void (*)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL)))original)(app, openOptionsSel, rewritten, options, completion);
+        });
+        g_origOpenURLWithOptions = method_setImplementation(openOptions, replacement);
+    }
+
+    g_urlHooksInstalled = YES;
+    mlf_log(@"URLHOOK installed canOpenURL=%d openURL=%d openURL:options:=%d",
+            g_origCanOpenURL != NULL ? 1 : 0,
+            g_origOpenURL != NULL ? 1 : 0,
+            g_origOpenURLWithOptions != NULL ? 1 : 0);
+}
+
 // --- Access group discovery ----------------------------------------------
 // Two probes are used. The first one asks for nothing in particular and reports the
 // group the profile grants by default; on a wildcard profile ("TEAMID.*") that value
@@ -400,6 +558,18 @@ static void MultiLineFixInit(void) {
     // Resolve this app's keychain drawer before anything else and open the log.
     getDynamicAccessGroup();
     mlf_log(@"=== LAUNCH bundle=%@ ag=%@ ===", [[NSBundle mainBundle] bundleIdentifier], getDynamicAccessGroup());
+
+    // LINE's sticker / theme / official-account deep links keep using line://, which
+    // this build no longer registers; point them at the renamed schemes.
+    mlf_resolveLineSchemes();
+    mlf_installURLHooks();
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+        if (!g_lineSchemesResolved) mlf_resolveLineSchemes();
+        mlf_installURLHooks();
+    }];
 
     // Swizzle NSFileManager containerURLForSecurityApplicationGroupIdentifier:
     Class fmClass = [NSFileManager class];
