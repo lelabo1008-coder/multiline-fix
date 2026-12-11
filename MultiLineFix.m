@@ -276,14 +276,75 @@ static NSString *getDynamicAccessGroup(void) {
     return g_targetAccessGroup;
 }
 
+// --- Item-name namespace --------------------------------------------------
+// The access-group split above needs the profile to grant "TEAMID.<bundle id>". When it
+// only grants the wildcard drawer ("TEAMID.*"), every LINE copy still ends up in one
+// physical drawer, and the item name is the only thing left that can keep them apart.
+// So every generic-password item is stored under "mlf.<bundle id>::<service>":
+// LINE2 asking for its own service name addresses "mlf.jp.naver.line2::<service>", which
+// no other copy's add, read, update or delete can match - whatever certificate the build
+// is signed with and whichever drawer it lands in.
+static NSString *g_serviceNamespace = nil;
+
+static NSString *mlf_serviceNamespace(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+        if (bundleID.length == 0) bundleID = @"unknown.bundle";
+        g_serviceNamespace = [[NSString alloc] initWithFormat:@"mlf.%@::", bundleID];
+    });
+    return g_serviceNamespace;
+}
+
+// nil means "no class given". The other classes (key / certificate / identity) reject
+// kSecAttrService with errSecParam, so those dictionaries are left untouched.
+static BOOL mlf_isGenericPasswordClass(id cls) {
+    if (cls == nil) return YES;
+    if (![cls isKindOfClass:[NSString class]]) return NO;
+    return [(NSString *)cls isEqualToString:(__bridge NSString *)kSecClassGenericPassword];
+}
+
+// Rewrites kSecAttrService to this copy's namespace. Returns YES when a name had to be
+// filled in because the caller named none, so the caller can retry without it if the OS
+// rejects the key.
+static BOOL mlf_namespaceService(NSMutableDictionary *m, BOOL isQuery, BOOL allowInsert) {
+    if (!mlf_isGenericPasswordClass(m[(__bridge id)kSecClass])) return NO;
+
+    NSString *space = mlf_serviceNamespace();
+    if (space.length == 0) return NO;
+
+    id service = m[(__bridge id)kSecAttrService];
+    if (service != nil) {
+        if (![service isKindOfClass:[NSString class]]) return NO;
+        NSString *name = (NSString *)service;
+        if ([name hasPrefix:space]) return NO;          // already this copy's item
+        m[(__bridge id)kSecAttrService] = [space stringByAppendingString:name];
+        return NO;
+    }
+
+    // No service named: a search, update query or add still has to land on this copy's
+    // own slot and never on a bare/shared one. Callers that name no service all share
+    // the single "__default__" name, which the namespace keeps apart as well.
+    if (!isQuery && !allowInsert) return NO;
+    m[(__bridge id)kSecAttrService] = [space stringByAppendingString:@"__default__"];
+    return YES;
+}
+
 // --- Keychain dictionary rewriting ---------------------------------------
-// isQuery       : the dictionary is a search query (CopyMatching/Update query/Delete)
-// allowAGInsert : the access group may be filled in when the caller left it out
-//                 (search query, or the attributes handed to SecItemAdd)
-// outAddedSkip  : set when kSecUseAuthenticationUISkip was added, so the caller can
-//                 retry without it if the platform rejects the key
-static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, BOOL allowAGInsert, BOOL *outAddedSkip) {
+// isQuery          : the dictionary is a search query (CopyMatching / Update query / Delete)
+// allowAGInsert    : the access group may be filled in when the caller left it out
+//                    (search query, or the attributes handed to SecItemAdd)
+// namespaceService : the item name may be namespaced per bundle id (see above)
+// addAuthSkip      : kSecUseAuthenticationUISkip may be added to a query
+// outAddedSkip     : set when kSecUseAuthenticationUISkip was added, so the caller can
+//                    retry without it if the platform rejects the key
+// outFilledService : set when a service name was filled in (rather than replaced), for
+//                    the same reason. A delete never uses that retry.
+static CFDictionaryRef mlf_rewriteDict(CFDictionaryRef dict, BOOL isQuery, BOOL allowAGInsert,
+                                       BOOL namespaceService, BOOL addAuthSkip,
+                                       BOOL *outAddedSkip, BOOL *outFilledService) {
     if (outAddedSkip) *outAddedSkip = NO;
+    if (outFilledService) *outFilledService = NO;
     if (!dict) return NULL;
     NSMutableDictionary *m = [(__bridge NSDictionary *)dict mutableCopy];
 
@@ -304,6 +365,13 @@ static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, B
         }
     }
 
+    // Isolation of the item name itself, so the copies stay apart even when they share
+    // one drawer. Applied to every call, including deletes.
+    if (namespaceService) {
+        BOOL filled = mlf_namespaceService(m, isQuery, allowAGInsert);
+        if (outFilledService) *outFilledService = filled;
+    }
+
     // Safety net against the "암호 입력" prompt: when the caller asked for no prompt,
     // no access control and no authentication UI policy, skip items that would need
     // interactive authentication instead of letting the system raise the dialog.
@@ -313,7 +381,7 @@ static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, B
 #pragma clang diagnostic pop
     BOOL hasAC = m[(__bridge id)kSecAttrAccessControl] != nil;
     BOOL hasAuthUI = m[(__bridge id)kSecUseAuthenticationUI] != nil;
-    if (isQuery && !hasPrompt && !hasAC && !hasAuthUI) {
+    if (addAuthSkip && isQuery && !hasPrompt && !hasAC && !hasAuthUI) {
         m[(__bridge id)kSecUseAuthenticationUI] = (__bridge id)kSecUseAuthenticationUISkip;
         if (outAddedSkip) *outAddedSkip = YES;
     }
@@ -325,6 +393,12 @@ static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, B
     return (__bridge_retained CFDictionaryRef)m;
 }
 
+// Keeps the signature the rest of the file and the notes refer to: namespace the item
+// name, allow filling one in, and add the auth-UI safety key to queries.
+static CFDictionaryRef rewriteKeychainDict(CFDictionaryRef dict, BOOL isQuery, BOOL allowAGInsert, BOOL *outAddedSkip) {
+    return mlf_rewriteDict(dict, isQuery, allowAGInsert, YES, YES, outAddedSkip, NULL);
+}
+
 OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     CFDictionaryRef fixed = rewriteKeychainDict(attributes, NO, YES, NULL);
     OSStatus st = SecItemAdd(fixed ? fixed : attributes, result);
@@ -334,11 +408,19 @@ OSStatus hooked_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
 
 OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     BOOL addedSkip = NO;
-    CFDictionaryRef fixed = rewriteKeychainDict(query, YES, YES, &addedSkip);
+    BOOL filledService = NO;
+    CFDictionaryRef fixed = mlf_rewriteDict(query, YES, YES, YES, YES, &addedSkip, &filledService);
     OSStatus st = SecItemCopyMatching(fixed ? fixed : query, result);
     if (st == errSecParam && addedSkip && (result == NULL || *result == NULL)) {
-        // Never let the extra key itself break a lookup.
-        CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
+        // Never let the extra auth-UI key itself break a lookup; the item namespace stays.
+        CFDictionaryRef retry = mlf_rewriteDict(query, YES, YES, YES, NO, NULL, NULL);
+        st = SecItemCopyMatching(retry ? retry : query, result);
+        if (retry) CFRelease(retry);
+    }
+    if (st == errSecParam && filledService && (result == NULL || *result == NULL)) {
+        // Last resort for a caller that named no service at all: look it up without the
+        // name we filled in. This is a read, so nothing of another copy can be lost.
+        CFDictionaryRef retry = mlf_rewriteDict(query, YES, YES, NO, NO, NULL, NULL);
         st = SecItemCopyMatching(retry ? retry : query, result);
         if (retry) CFRelease(retry);
     }
@@ -348,13 +430,19 @@ OSStatus hooked_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
 
 OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
     BOOL addedSkip = NO;
-    CFDictionaryRef fixedQ = rewriteKeychainDict(query, YES, YES, &addedSkip);
+    BOOL filledService = NO;
+    CFDictionaryRef fixedQ = mlf_rewriteDict(query, YES, YES, YES, YES, &addedSkip, &filledService);
     CFDictionaryRef fixedA = rewriteKeychainDict(attributesToUpdate, NO, NO, NULL);
     OSStatus st = SecItemUpdate(fixedQ ? fixedQ : query, fixedA ? fixedA : attributesToUpdate);
     if (st == errSecParam && addedSkip) {
         // kSecUseAuthenticationUISkip is documented for matching only; if this OS
-        // rejects it here, run the update exactly as before rather than fail it.
-        CFDictionaryRef retryQ = rewriteKeychainDict(query, NO, YES, NULL);
+        // rejects it here, run the update with the namespace only.
+        CFDictionaryRef retryQ = mlf_rewriteDict(query, YES, YES, YES, NO, NULL, NULL);
+        st = SecItemUpdate(retryQ ? retryQ : query, fixedA ? fixedA : attributesToUpdate);
+        if (retryQ) CFRelease(retryQ);
+    }
+    if (st == errSecParam && filledService) {
+        CFDictionaryRef retryQ = mlf_rewriteDict(query, YES, YES, NO, NO, NULL, NULL);
         st = SecItemUpdate(retryQ ? retryQ : query, fixedA ? fixedA : attributesToUpdate);
         if (retryQ) CFRelease(retryQ);
     }
@@ -363,16 +451,23 @@ OSStatus hooked_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesT
     return st;
 }
 
+// A delete is the one call that can log another copy out, so it is handled strictly: the
+// query always carries this copy's namespace (class + service), and the namespace is
+// never dropped for a retry. A query that named no service is answered with this copy's
+// own "__default__" slot instead of a bare "all of them" delete, which is what used to
+// wipe LINE2's tokens the first time a new copy was launched.
 OSStatus hooked_SecItemDelete(CFDictionaryRef query) {
     BOOL addedSkip = NO;
-    CFDictionaryRef fixed = rewriteKeychainDict(query, YES, YES, &addedSkip);
+    BOOL filledService = NO;
+    CFDictionaryRef fixed = mlf_rewriteDict(query, YES, YES, YES, YES, &addedSkip, &filledService);
     OSStatus st = SecItemDelete(fixed ? fixed : query);
+    if (fixed) CFRelease(fixed);
     if (st == errSecParam && addedSkip) {
-        CFDictionaryRef retry = rewriteKeychainDict(query, NO, YES, NULL);
+        // Shed only the auth-UI key. Without it a delete can miss, never overreach.
+        CFDictionaryRef retry = mlf_rewriteDict(query, YES, YES, YES, NO, NULL, NULL);
         st = SecItemDelete(retry ? retry : query);
         if (retry) CFRelease(retry);
     }
-    if (fixed) CFRelease(fixed);
     return st;
 }
 
