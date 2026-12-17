@@ -330,6 +330,26 @@ static BOOL mlf_namespaceService(NSMutableDictionary *m, BOOL isQuery, BOOL allo
     return YES;
 }
 
+// --- hidetalk signing-probe passthrough -----------------------------------
+// hidetalk (KakaoTalkCustomizer.dylib, "svc.portable_keychain") proves at launch that a
+// keychain item it adds lands in the access group it asked for: it hands SecItemAdd a
+// service name of its own, then reads back and deletes the item with the group the add
+// reported, and requires that group to equal the one it requested. Rewriting that
+// dictionary - this copy's drawer plus the "mlf.<bundle id>::" item name - makes the
+// group read back differ from the requested one, so the probe ends as "assigned !=
+// group" and hidetalk switches all of its features off as a failed dependency.
+// A probe item never holds app data, so a dictionary carrying this service name is
+// passed to the real SecItem* call untouched, while every other keychain call keeps
+// this copy's isolation.
+static NSString *const kHidetalkProbeService = @"io.github.kakaotalkcustomizer.v2.signing-probe";
+
+static BOOL mlf_isHidetalkProbe(CFDictionaryRef dict) {
+    if (!dict) return NO;
+    id service = ((__bridge NSDictionary *)dict)[(__bridge id)kSecAttrService];
+    return [service isKindOfClass:[NSString class]] &&
+           [(NSString *)service isEqualToString:kHidetalkProbeService];
+}
+
 // --- Keychain dictionary rewriting ---------------------------------------
 // isQuery          : the dictionary is a search query (CopyMatching / Update query / Delete)
 // allowAGInsert    : the access group may be filled in when the caller left it out
@@ -346,6 +366,9 @@ static CFDictionaryRef mlf_rewriteDict(CFDictionaryRef dict, BOOL isQuery, BOOL 
     if (outAddedSkip) *outAddedSkip = NO;
     if (outFilledService) *outFilledService = NO;
     if (!dict) return NULL;
+    // hidetalk's signing probe must see the keychain as it really is; a NULL rewrite makes
+    // every hooked_SecItem* call pass the caller's own dictionary through unchanged.
+    if (mlf_isHidetalkProbe(dict)) return NULL;
     NSMutableDictionary *m = [(__bridge NSDictionary *)dict mutableCopy];
 
     // Isolation: point every call at this app's own drawer. A concrete group is written
