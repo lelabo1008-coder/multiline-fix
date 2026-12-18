@@ -292,8 +292,8 @@ static void VNAdContainerMoved(id self, SEL _cmd) {
     VNCollapseForce((UIView *)self);
 }
 
-static CGSize VNZeroIntrinsicSize(id self, SEL _cmd) { return CGSizeZero; }
-static CGSize VNZeroSizeThatFits(id self, SEL _cmd, CGSize size) { return CGSizeZero; }
+static CGSize VNZeroIntrinsicSize(id self, SEL _cmd) { CGSize z = {0, 0}; return z; }
+static CGSize VNZeroSizeThatFits(id self, SEL _cmd, CGSize size) { CGSize z = {0, 0}; return z; }
 
 // (v4) constructor 에서 가볍게 거는 훅 — 광고 뷰 자체 + 더보기 탭 광고 컨테이너.
 // NSClassFromString + method_setImplementation 몇 개뿐이라 스플래시에 부담이 없다.
