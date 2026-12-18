@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  final (v20 클린 최종본 — 진단 로그·[진단 로그 복사] 제거)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  final-fast (final 동작 그대로 + 시작 경로 최적화)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -207,6 +207,22 @@
 //                          [diag][badge]/[diag][oc]/[diag][chatlist] 진단 블록 전부 제거.
 //                        — VNLog 는 no-op 으로 경량화(분산 로그 출력 없음). 부팅 완료 시 NSLog 1줄만.
 //                        — 설정 화면 버전 표기 "Vanish 1.0 (Final)".
+//                  · final-fast: 시작(콜드 스타트) 경로 최적화 — 기능 동작은 final 과 동일.
+//                        — (1) vn_deleted_store_load(): constructor 동기 호출 → 메인큐 dispatch_async 블록 첫머리
+//                          (VNHookMediaBadge 보다 먼저) 로 이동. @autoreleasepool + NSString rangeOfString/substring
+//                          대신 UTF-8 C 문자열 strtoll 파싱, 메모리 링 적재는 잠금 1회 배치(vn_media_load_batch)로
+//                          O(n) 중복 스캔 제거(2,000건 × 2회 = 최대 4,000회의 O(n) 스캔 → 0회).
+//                        — (2) VNInstallSQLHooks(): 심볼 8개 × 이미지 2개 = 최대 16회의 전체 __got 스캔을
+//                          이미지당 1회(vn_rebind_image_batch)로 합침. 본문 __got 37,646칸 × 8회 → × 1회,
+//                          주소 비교가 빗나갈 때만 같은 순회에서 칸당 dladdr 1회. 비어 있는 lane 은 스킵.
+//                        — (3) VNHideAds(): NSArray 리터럴 33개(서브 배열·문자열) 할당 → 정적 C 표(objc_getClass/
+//                          sel_registerName). VNHookCryptoDecrypt(): NSClassFromString/NSSelectorFromString →
+//                          objc_getClass/sel_registerName.
+//                        — (4) 터치 경로: VNOrigFor 를 (Class,SEL) C 표 조회로 바꿔 sendEvent·높이 질의마다 하던
+//                          NSString 키 생성 제거, VNIsBubbleCellView/VNTouchIsOnPopupOrControl/VNWindowHookSeen 을
+//                          C 문자열·Class 포인터 비교로. (채팅 화면 판별 조기 가드는 확실성이 없어 넣지 않음)
+//                        — VNLog 를 매크로 no-op 으로 바꿔 인자식(NSStringFromClass 등) 평가도 제거. 부팅 완료 NSLog 1줄 유지.
+//                        — 설정 화면 버전 표기 "Vanish 1.0 (Fast)".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -258,10 +274,8 @@ static IMP VNAddOverride(Class cls, SEL sel, IMP newIMP);   // 아래(흔들기 
 #pragma mark - 0) 로그 헬퍼 (final — 진단 링 버퍼 없음 · VNLog no-op)
 
 // 최종본: 런타임 진단 링 버퍼·진단 로그를 두지 않는다. 남아 있는 VNLog 호출은 no-op.
-static void VNLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
-static void VNLog(NSString *fmt, ...) {
-    (void)fmt;
-}
+// (final-fast) 함수 호출 대신 매크로 no-op 으로 바꿔 인자식(NSStringFromClass 등) 평가 비용까지 없앤다.
+#define VNLog(...) ((void)0)
 
 #pragma mark - 1) 광고 숨김
 
@@ -273,10 +287,42 @@ static BOOL VNNoopBoolIMP(id self, SEL _cmd, ...) {
     return NO;
 }
 
-static BOOL VNHookNoop(NSString *className, SEL sel, BOOL returnsBool) {
-    Class cls = NSClassFromString(className);
+// (final-fast) 광고 로더 훅 표 — NSArray 리터럴(서브 배열·문자열 객체 33개) 할당 대신 정적 C 표.
+//   항목 = { 런타임 클래스명, 셀렉터명, BOOL 반환 여부(true=@"B", false=@"v") }
+typedef struct {
+    const char *cls;
+    const char *sel;
+    BOOL        returnsBool;
+} vn_ad_hook_spec;
+
+// (final-fast) ASCII 대소문자 무시 부분 문자열 — localizedCaseInsensitiveContainsString 의 할당 없는 대체.
+//   (vn_lc 는 아직 정의 전이라 여기서는 로컬 ASCII 소문자 변환을 쓴다.)
+static BOOL VNCStrContainsCI(const char *hay, const char *needle) {
+    if (!hay || !needle) return NO;
+    size_t nl = strlen(needle);
+    if (nl == 0) return YES;
+    size_t hl = strlen(hay);
+    if (hl < nl) return NO;
+    for (size_t i = 0; i + nl <= hl; i++) {
+        size_t j = 0;
+        while (j < nl) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+            if (a != b) break;
+            j++;
+        }
+        if (j == nl) return YES;
+    }
+    return NO;
+}
+
+static BOOL VNHookNoopC(const char *className, const char *selName, BOOL returnsBool) {
+    if (!className || !selName) return NO;
+    Class cls = objc_getClass(className);
     if (!cls) return NO;
-    Method m = class_getInstanceMethod(cls, sel);
+    Method m = class_getInstanceMethod(cls, sel_registerName(selName));
     if (!m) return NO;
     method_setImplementation(m, returnsBool ? (IMP)VNNoopBoolIMP : (IMP)VNNoopIMP);
     return YES;
@@ -311,87 +357,82 @@ static void VNAdCellDidMoveToSuperviewHide(id self, SEL _cmd) {
 
 static int VNHideAds(void) {
     // (a) SDK 로더: 요청 자체를 막는다(트래킹/과금 요청 없음).
-    //     ※ 항목 = @[클래스, 셀렉터, @"B"(BOOL 반환) 또는 @"v"(void)]
     //     ※ BizBoardProvider -loadWithUserObject:contentObject:duplicateKey: /
     //        -firstLoadWithDuplicateKey: 는 v3 에서 뺐다. 이 둘을 막으면 비즈보드
     //        기반 화면(카톡이벤트·지역 비즈보드)의 콘텐츠 로딩 자체가 시작되지 않아
     //        "알 수 없는 오류로 페이지를 로딩할 수 없습니다." 가 떴다.
-    NSArray *loaderHooks = @[
+    static const vn_ad_hook_spec kVNHooks[] = {
         // AdFit 네이티브/배너 계열
-        @[@"_TtC7AdFitPM19AdFitNativeAdLoader",    @"loadAdWithKeyword:regionId:duplicateKey:", @"v"],
-        @[@"_TtC7AdFitPM18FriendFeedAdLoader",     @"loadAdWithPosition:",                     @"v"],
-        @[@"_TtC7AdFitPM23ShortFormNativeAdLoader", @"loadAdWithPosition:",                    @"v"],
-        @[@"_TtC7AdFitPM22AdFitQuickViewAdLoader", @"loadAdWithKeyword:regionId:",             @"v"],
-        @[@"_TtC7AdFitPM11NasAdLoader",            @"loadAd",                                  @"v"],
-        @[@"_TtC7AdFitPM14ThreadAdLoader",         @"loadAd",                                  @"v"],
+        { "_TtC7AdFitPM19AdFitNativeAdLoader",    "loadAdWithKeyword:regionId:duplicateKey:", NO },
+        { "_TtC7AdFitPM18FriendFeedAdLoader",     "loadAdWithPosition:",                     NO },
+        { "_TtC7AdFitPM23ShortFormNativeAdLoader", "loadAdWithPosition:",                    NO },
+        { "_TtC7AdFitPM22AdFitQuickViewAdLoader", "loadAdWithKeyword:regionId:",             NO },
+        { "_TtC7AdFitPM11NasAdLoader",            "loadAd",                                  NO },
+        { "_TtC7AdFitPM14ThreadAdLoader",         "loadAd",                                  NO },
         // · v4: _TtC7AdFitPM17BrandChipAdLoader -loadAd 훅은 뺐다.
         //   브랜드칩 로더를 막으면 '지금 → 카톡이벤트' 페이지가 기본 폴백 로딩에 실패해
         //   "알 수 없는 오류로 페이지를 로딩할 수 없습니다." 가 뜬다.
-        @[@"_TtC7AdFitPM18AdFitFocusAdLoader",     @"loadAd",                                  @"v"],
-        @[@"_TtC7AdFitPM17AdFitBannerAdView",      @"loadAd",                                  @"v"],
-        @[@"_TtC7AdFitPM23AdFitGlobalBannerAdView", @"loadAd",                                 @"v"],
-        @[@"_TtC7AdFitPM14BizBoardAdView",         @"loadAd",                                  @"v"],
-    ];
-    // (b) 카카오톡·각 모듈 델리게이트: 혹시 다른 경로로 광고가 와도 화면에 붙이지 않는다.
-    NSArray *appHooks = @[
+        { "_TtC7AdFitPM18AdFitFocusAdLoader",     "loadAd",                                  NO },
+        { "_TtC7AdFitPM17AdFitBannerAdView",      "loadAd",                                  NO },
+        { "_TtC7AdFitPM23AdFitGlobalBannerAdView", "loadAd",                                 NO },
+        { "_TtC7AdFitPM14BizBoardAdView",         "loadAd",                                  NO },
+        // (b) 카카오톡·각 모듈 델리게이트: 혹시 다른 경로로 광고가 와도 화면에 붙이지 않는다.
         // 채팅 탭
-        @[@"_TtC9KakaoTalk18ChatsListAdService",                     @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC9KakaoTalk20ChatsBizboardManager",                   @"bizBoardProviderDidReceiveAd:", @"v"],
-        @[@"_TtC11TalkAppBase15BizboardManager",                     @"bizBoardProviderDidReceiveAd:", @"v"],
+        { "_TtC9KakaoTalk18ChatsListAdService",                     "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC9KakaoTalk20ChatsBizboardManager",                   "bizBoardProviderDidReceiveAd:", NO },
+        { "_TtC11TalkAppBase15BizboardManager",                     "bizBoardProviderDidReceiveAd:", NO },
         // 오픈채팅 탭
-        @[@"_TtC9KakaoTalk24OpenChatsBizboardManager",               @"bizBoardProviderDidReceiveAd:", @"v"],
-        @[@"_TtC9KakaoTalk27OpenChatsTabBizboardManager",            @"bizBoardProviderDidReceiveAd:", @"v"],
-        @[@"_TtC8OpenLinkP33_1DB0A36F79B52207651242425005DB9B27OpenChatListBannerAdService", @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC8OpenLink27OpenChatFeedAdCellViewModel",             @"threadAdLoaderDidReceiveAd:", @"v"],
+        { "_TtC9KakaoTalk24OpenChatsBizboardManager",               "bizBoardProviderDidReceiveAd:", NO },
+        { "_TtC9KakaoTalk27OpenChatsTabBizboardManager",            "bizBoardProviderDidReceiveAd:", NO },
+        { "_TtC8OpenLinkP33_1DB0A36F79B52207651242425005DB9B27OpenChatListBannerAdService", "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC8OpenLink27OpenChatFeedAdCellViewModel",             "threadAdLoaderDidReceiveAd:", NO },
         // 친구 탭 / 친구 피드
-        @[@"_TtC23FriendsFeedPresentation32FriendsListGlobalBizboardManager", @"adViewDidReceiveAd:", @"v"],
-        @[@"_TtC23FriendsFeedPresentation34FriendsBirthdayListBizboardManager", @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC17FriendsFeedDomain21FriendBizboardManager",         @"bizBoardProviderDidReceiveAd:", @"v"],
-        @[@"_TtC17FriendsFeedDomain25FriendListBizboardManager",     @"bizBoardProviderDidReceiveAd:", @"v"],
-        @[@"_TtC15FriendsFeedDataP33_833E56AAC4A2454FD0B5AFA8BEFB5F9517FeedADLoadHandler", @"friendFeedAdLoaderDidReceiveAd:", @"v"],
+        { "_TtC23FriendsFeedPresentation32FriendsListGlobalBizboardManager", "adViewDidReceiveAd:", NO },
+        { "_TtC23FriendsFeedPresentation34FriendsBirthdayListBizboardManager", "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC17FriendsFeedDomain21FriendBizboardManager",         "bizBoardProviderDidReceiveAd:", NO },
+        { "_TtC17FriendsFeedDomain25FriendListBizboardManager",     "bizBoardProviderDidReceiveAd:", NO },
+        { "_TtC15FriendsFeedDataP33_833E56AAC4A2454FD0B5AFA8BEFB5F9517FeedADLoadHandler", "friendFeedAdLoaderDidReceiveAd:", NO },
         // 더보기 탭
-        @[@"_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         @"nativeAdLoaderDidReceiveAds:", @"v"],
-        @[@"_TtC9KakaoTalk23MoreTabNativeADProvider",                @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC9KakaoTalk23MoreTabNativeADProvider",                @"nativeAdLoaderDidReceiveAds:", @"v"],
+        { "_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         "nativeAdLoaderDidReceiveAds:", NO },
+        { "_TtC9KakaoTalk23MoreTabNativeADProvider",                "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC9KakaoTalk23MoreTabNativeADProvider",                "nativeAdLoaderDidReceiveAds:", NO },
         // 전역 배너 / 기타 탭
-        @[@"_TtC9KakaoTalk21GlobalBizboardManager",                  @"adViewDidReceiveAd:", @"v"],
-        @[@"_TtC16ShortFormTabDataP33_3084A0625F7B2C07971A8A4421FE874E17ShortFormADLoader", @"shortFormNativeAdLoaderDidReceiveAd:", @"v"],
+        { "_TtC9KakaoTalk21GlobalBizboardManager",                  "adViewDidReceiveAd:", NO },
+        { "_TtC16ShortFormTabDataP33_3084A0625F7B2C07971A8A4421FE874E17ShortFormADLoader", "shortFormNativeAdLoaderDidReceiveAd:", NO },
         // · v4: BrandChipADLoaderSDKWrapper -brandChipAdLoaderDidReceiveAd: 훅도 뺐다.
         //   (위 BrandChipAdLoader 훅과 한 쌍 — 수신 콜백을 막으면 로더가 끝나지 않아
         //    카톡이벤트 페이지가 오류로 떨어진다.)
-        @[@"_TtC10PlusFriend24PlusFriendDataController",             @"nativeAdLoaderDidReceiveAds:", @"v"],
-        @[@"_TtC9VoiceTalk17VTNativeAdManager",                      @"nativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC9VoiceTalk8VTAdView",                                @"adViewDidReceiveAd:", @"v"],
-    ];
-
+        { "_TtC10PlusFriend24PlusFriendDataController",             "nativeAdLoaderDidReceiveAds:", NO },
+        { "_TtC9VoiceTalk17VTNativeAdManager",                      "nativeAdLoaderDidReceiveAd:", NO },
+        { "_TtC9VoiceTalk8VTAdView",                                "adViewDidReceiveAd:", NO },
+    };
     int hooked = 0;
-    for (NSArray *hook in [loaderHooks arrayByAddingObjectsFromArray:appHooks]) {
-        BOOL isBool = [hook[2] isEqualToString:@"B"];
-        if (VNHookNoop(hook[0], NSSelectorFromString(hook[1]), isBool)) hooked++;
+    for (size_t i = 0; i < sizeof(kVNHooks) / sizeof(kVNHooks[0]); i++) {
+        if (VNHookNoopC(kVNHooks[i].cls, kVNHooks[i].sel, kVNHooks[i].returnsBool)) hooked++;
     }
     // (v12) 클래스명 기반(대소문자 무시) 광고/비즈보드 셀 숨김 — TalkAppBase.BizboardCollectionCell /
     //   KakaoTalk.ChatsListAdCell / ChatListADCollectionCell. 아래쪽 광고 로더 훅과 별개로,
     //   이미 만들어진 셀이 화면에 붙는 순간 hidden 처리한다.
-    NSArray<NSString *> *nameNeedles = @[@"BizboardCollectionCell", @"ChatsListAdCell", @"ChatListADCollectionCell"];
     int classHooks = 0;
-    Class cs = NSClassFromString(@"_TtC11TalkAppBase22BizboardCollectionCell");
+    Class cs = objc_getClass("_TtC11TalkAppBase22BizboardCollectionCell");
     for (Class c = cs; c; c = class_getSuperclass(c)) {   // 서브클래스(WithoutSoundManager 등)까지 훑는다
         const char *nm = class_getName(c);
         if (!nm) break;
-        NSString *sn = [NSString stringWithUTF8String:nm];
-        if (!VNClassLike(sn, nameNeedles)) continue;
-        SEL sel = NSSelectorFromString(@"didMoveToSuperview");
+        if (!(VNCStrContainsCI(nm, "BizboardCollectionCell") || VNCStrContainsCI(nm, "ChatsListAdCell") ||
+              VNCStrContainsCI(nm, "ChatListADCollectionCell"))) continue;
+        SEL sel = sel_registerName("didMoveToSuperview");
         if (class_getInstanceMethod(c, sel)) {
             VNHookMethod(c, sel, (IMP)VNAdCellDidMoveToSuperviewHide);
             classHooks++;
         }
         break;
     }
-    for (NSString *nm in @[@"_TtC9KakaoTalk15ChatsListAdCell", @"_TtC9KakaoTalk24ChatListADCollectionCell"]) {
-        Class c = NSClassFromString(nm);
+    static const char *kAdCells[] = { "_TtC9KakaoTalk15ChatsListAdCell", "_TtC9KakaoTalk24ChatListADCollectionCell" };
+    for (size_t i = 0; i < sizeof(kAdCells) / sizeof(kAdCells[0]); i++) {
+        Class c = objc_getClass(kAdCells[i]);
         if (!c) continue;
-        SEL sel = NSSelectorFromString(@"didMoveToSuperview");
+        SEL sel = sel_registerName("didMoveToSuperview");
         if (class_getInstanceMethod(c, sel)) {
             VNHookMethod(c, sel, (IMP)VNAdCellDidMoveToSuperviewHide);
             classHooks++;
@@ -404,6 +445,21 @@ static int VNHideAds(void) {
 
 #pragma mark - 1-b) 런타임 메서드 훅 도우미
 
+// (final-fast) (Class, SEL) → 원본 IMP 고정 C 표.
+//   기존 VNOrigFor 는 호출될 때마다(터치 sendEvent · 셀 높이 질의 · willDisplayCell 등 핫패스)
+//   [NSString stringWithFormat:@"%p|%@", …] 키를 새로 만들었다. 훅 대상은 수십 개뿐이므로
+//   포인터 비교 표에서 찾고, 표가 가득 차면 기존 NSDictionary 경로로 폴백한다.
+#define VN_ORIG_FAST_MAX 256
+
+typedef struct {
+    Class cls;
+    SEL   sel;
+    IMP   imp;
+} vn_orig_entry;
+
+static vn_orig_entry vnOrigFast[VN_ORIG_FAST_MAX];
+static int vnOrigFastCount = 0;   // 항목을 다 채운 뒤 release-store 로만 증가
+
 static NSMutableDictionary<NSString *, NSValue *> *VNOrigIMPMap(void) {
     static NSMutableDictionary *m;
     static dispatch_once_t once;
@@ -411,9 +467,38 @@ static NSMutableDictionary<NSString *, NSValue *> *VNOrigIMPMap(void) {
     return m;
 }
 
+static void VNOrigStore(Class cls, SEL sel, IMP imp) {
+    if (!cls || !sel || !imp) return;
+    int n = __atomic_load_n(&vnOrigFastCount, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        if (vnOrigFast[i].cls == cls && vnOrigFast[i].sel == sel) {
+            vnOrigFast[i].imp = imp;
+            return;
+        }
+    }
+    if (n < VN_ORIG_FAST_MAX) {
+        vnOrigFast[n].cls = cls;
+        vnOrigFast[n].sel = sel;
+        vnOrigFast[n].imp = imp;
+        __atomic_store_n(&vnOrigFastCount, n + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    VNOrigIMPMap()[[NSString stringWithFormat:@"%p|%@", (void *)cls, NSStringFromSelector(sel)]]
+        = [NSValue valueWithPointer:imp];
+}
+
 static IMP VNOrigFor(id obj, SEL sel) {
     // 훅을 건 클래스를 찾아 그 클래스의 원래 IMP 를 돌려준다.
     // (서브클래스가 상속해서 부르는 경우까지 대응하려고 체인을 따라 올라간다)
+    int n = __atomic_load_n(&vnOrigFastCount, __ATOMIC_ACQUIRE);
+    if (n > 0 && sel) {
+        for (Class c = object_getClass(obj); c; c = class_getSuperclass(c)) {
+            for (int i = 0; i < n; i++) {
+                if (vnOrigFast[i].cls == c && vnOrigFast[i].sel == sel) return vnOrigFast[i].imp;
+            }
+        }
+    }
+    if (n < VN_ORIG_FAST_MAX) return NULL;   // 표에 전부 들어 있음 — 폴백 사전은 비어 있다
     for (Class c = object_getClass(obj); c; c = class_getSuperclass(c)) {
         NSString *k = [NSString stringWithFormat:@"%p|%@", (void *)c, NSStringFromSelector(sel)];
         NSValue *v = VNOrigIMPMap()[k];
@@ -425,10 +510,7 @@ static IMP VNOrigFor(id obj, SEL sel) {
 static void VNHookMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return;
     IMP prev = VNAddOverride(cls, sel, newIMP);
-    if (prev) {
-        VNOrigIMPMap()[[NSString stringWithFormat:@"%p|%@", (void *)cls, NSStringFromSelector(sel)]]
-            = [NSValue valueWithPointer:prev];
-    }
+    if (prev) VNOrigStore(cls, sel, prev);
 }
 
 // (v6) v3~v5 에서 탭 공백(채팅 탭 상단 · 오픈채팅 탭 위/아래 · 더보기 중간)을 줄이려고
@@ -1440,39 +1522,110 @@ static void vn_persist_deleted_id(long long chat, long long log) {
     vn_trigger_badge_refresh();
 }
 
-// 시작 시(생성자, SQL 훅 설치 전) NSUserDefaults 에서 읽어 메모리 링에 전부 올린다.
+// (final-fast) 시작 로드 전용 배치 적재 — 잠금 1회로 kind 0·1 을 한 번에 넣는다.
+//   vnDeletedIdSet 으로 같은 문자열은 이미 걸러졌고(우리 저장 형식은 "%lld:%lld" 로 유일),
+//   2,000건 × 2회의 vn_media_add_ex O(n) 중복 스캔(최대 약 800만 회 비교 + 4,000회 잠금)을 없앤다.
+static void vn_media_load_batch(const long long *chats, const long long *logs, NSUInteger n) {
+    if (!chats || !logs || n == 0) return;
+    pthread_mutex_lock(&vnMediaLock);
+    if (!vnMediaRing) {
+        vnMediaRing = (vn_media_key *)calloc(VN_MEDIA_RING, sizeof(vn_media_key));
+        if (!vnMediaRing) { pthread_mutex_unlock(&vnMediaLock); return; }
+    }
+    for (NSUInteger i = 0; i < n; i++) {
+        for (int kind = 0; kind <= 1; kind++) {
+            vn_media_key *slot = &vnMediaRing[vnMediaNext];
+            slot->chat = chats[i];
+            slot->log = logs[i];
+            slot->kind = kind;
+            vnMediaNext = (vnMediaNext + 1) % VN_MEDIA_RING;
+            if (vnMediaCount < VN_MEDIA_RING) vnMediaCount++;
+        }
+    }
+    pthread_mutex_unlock(&vnMediaLock);
+}
+
+// (final-fast) 시작 시(메인큐 dispatch_async 블록 첫머리 — VNHookMediaBadge 보다 먼저) NSUserDefaults 에서
+//   읽어 메모리 링에 전부 올린다. constructor 에서 동기로 돌지 않는다.
+//   · @autoreleasepool 로 감싸 파싱 중 임시 객체를 일찍 해제한다.
+//   · "chatId:logId" 파싱은 NSString rangeOfString:/substring/longLongValue 대신 UTF-8 C 문자열에서
+//     strchr + strtoll 로 처리한다(문자열 객체 생성 없음 — longLongValue 와 같은 접두 숫자 파싱).
+//   · 중복 제거는 기존 vnDeletedIdSet 그대로, 메모리 링 적재는 vn_media_load_batch 한 번으로.
 static void vn_deleted_store_load(void) {
-    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kKeyDeletedIds];
-    pthread_mutex_lock(&vnDeletedLock);
-    if (!vnDeletedIds) {
-        vnDeletedIds = [NSMutableArray array];
-        vnDeletedIdSet = [NSMutableSet set];
+    @autoreleasepool {
+        NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kKeyDeletedIds];
+        if (![arr isKindOfClass:[NSArray class]]) arr = nil;
+        NSUInteger cap = arr.count;
+        long long *chats = NULL, *logs = NULL;
+        const void **items = NULL;
+        NSUInteger n = 0;
+
+        if (cap > 0) {
+            chats = (long long *)calloc(cap, sizeof(long long));
+            logs  = (long long *)calloc(cap, sizeof(long long));
+            items = (const void **)calloc(cap, sizeof(void *));
+        }
+        if (cap > 0 && chats && logs && items) {
+            for (id item in arr) {
+                if (n >= cap) break;
+                if (![item isKindOfClass:[NSString class]]) continue;
+                NSString *sk = (NSString *)item;
+                const char *cs = sk.UTF8String;
+                if (!cs) continue;
+                const char *colon = strchr(cs, ':');
+                if (!colon) continue;
+                long long chat = strtoll(cs, NULL, 10);          // 콜론 앞 접두 숫자(없으면 0 — longLongValue 와 동일)
+                long long log  = strtoll(colon + 1, NULL, 10);   // 콜론 뒤 접두 숫자(없으면 0)
+                if (log <= 0) continue;
+                chats[n] = chat;
+                logs[n] = log;
+                items[n] = (__bridge const void *)sk;            // arr 가 살아 있는 동안 유효
+                n++;
+            }
+        }
+
+        pthread_mutex_lock(&vnDeletedLock);
+        if (!vnDeletedIds) {
+            vnDeletedIds = [NSMutableArray array];
+            vnDeletedIdSet = [NSMutableSet set];
+        }
+        long long *newChats = NULL, *newLogs = NULL;
+        NSUInteger nNew = 0;
+        if (n > 0) {
+            newChats = (long long *)calloc(n, sizeof(long long));
+            newLogs  = (long long *)calloc(n, sizeof(long long));
+        }
+        NSUInteger loaded = 0;
+        for (NSUInteger i = 0; i < n; i++) {
+            NSString *sk = (__bridge NSString *)items[i];
+            if ([vnDeletedIdSet containsObject:sk]) continue;
+            [vnDeletedIds addObject:sk];
+            [vnDeletedIdSet addObject:sk];
+            loaded++;
+            if (newChats && newLogs) {
+                newChats[nNew] = chats[i];
+                newLogs[nNew] = logs[i];
+                nNew++;
+            }
+        }
+        while (vnDeletedIds.count > vnDeletedStoreMax) {
+            NSString *old = vnDeletedIds.firstObject;
+            if (old) [vnDeletedIdSet removeObject:old];
+            [vnDeletedIds removeObjectAtIndex:0];
+        }
+        NSUInteger total = vnDeletedIds.count;
+        pthread_mutex_unlock(&vnDeletedLock);
+
+        if (nNew > 0) vn_media_load_batch(newChats, newLogs, nNew);
+        if (newChats) free(newChats);
+        if (newLogs) free(newLogs);
+        if (chats) free(chats);
+        if (logs) free(logs);
+        if (items) free(items);
+
+        VNLog(@"[Vanish][persist] loaded %lu deleted ids (total %lu)",
+              (unsigned long)loaded, (unsigned long)total);
     }
-    NSUInteger loaded = 0;
-    for (id item in arr) {
-        if (![item isKindOfClass:[NSString class]]) continue;
-        NSString *sk = (NSString *)item;
-        if ([vnDeletedIdSet containsObject:sk]) continue;
-        NSRange colon = [sk rangeOfString:@":"];
-        if (colon.location == NSNotFound) continue;
-        long long chat = [[sk substringToIndex:colon.location] longLongValue];
-        long long log = [[sk substringFromIndex:colon.location + 1] longLongValue];
-        if (log <= 0) continue;
-        [vnDeletedIds addObject:sk];
-        [vnDeletedIdSet addObject:sk];
-        loaded++;
-        vn_media_add_ex(chat, log, 0, YES);
-        vn_media_add_ex(chat, log, 1, YES);
-    }
-    while (vnDeletedIds.count > vnDeletedStoreMax) {
-        NSString *old = vnDeletedIds.firstObject;
-        if (old) [vnDeletedIdSet removeObject:old];
-        [vnDeletedIds removeObjectAtIndex:0];
-    }
-    NSUInteger total = vnDeletedIds.count;
-    pthread_mutex_unlock(&vnDeletedLock);
-    VNLog(@"[Vanish][persist] loaded %lu deleted ids (total %lu)",
-          (unsigned long)loaded, (unsigned long)total);
 }
 
 static NSUInteger vn_deleted_store_count(void) {
@@ -1742,9 +1895,10 @@ static id vn_decrypt_source_impl(id self, SEL _cmd, id identifier, id source) {
 
 static void VNHookCryptoDecrypt(void) {
     if (vnCryptHooked) return;
-    Class cls = NSClassFromString(@"KAODatabaseCrypto");
+    // (final-fast) NSClassFromString/NSSelectorFromString 대신 런타임 직접 조회(할당 없음).
+    Class cls = objc_getClass("KAODatabaseCrypto");
     if (!cls) return;
-    SEL sel = NSSelectorFromString(@"decryptWithIdentifier:source:");
+    SEL sel = sel_registerName("decryptWithIdentifier:source:");
     Method m = class_getClassMethod(cls, sel);
     if (!m) return;
     vnCryptOrig = (VNCryptIMP)method_getImplementation(m);
@@ -1876,19 +2030,35 @@ static BOOL vn_libname_matches(const char *dliFname, const char *baseName) {
     return NO;
 }
 
+// (final-fast) 리바인딩 항목 1개 — 심볼명·대체 함수·dlsym 원본 주소·원본 캡처 위치.
+typedef struct {
+    const char *symName;
+    void       *replacement;
+    void       *realHint;
+    void      **realOut;      // NULL 이 아니면 '처음 만난 원본 주소'를 한 번만 기록
+} vn_rebind_spec;
+
+#define VN_REBIND_MAX_SPECS 16
+#define VN_REBIND_MAX_HITS  64
+
 // 슬롯 값이 (a) 라이브러리에서 dlsym 한 주소와 같거나 (b) dladdr 로 보면 그 라이브러리의
 // 같은 이름 심볼이면 그 슬롯을 우리 함수로 바꾼다. (b)는 주소 비교가 빗나가도 잡아 준다.
 // 처음 만난 원본 주소는 realOut 으로 돌려준다(그 이미지가 실제로 부르던 함수).
-static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symName,
-                              void *replacement, void *realHint, const char *libPath,
-                              void **realOut, int isConstProtect) {
-    if (!mh || !replacement) return 0;
+//
+// (final-fast) 이전에는 심볼마다 이 함수를 따로 불러 이미지의 로드 커맨드·포인터 테이블 전체를
+//   심볼 8개만큼 다시 훑었고(본문 __got 37,646칸 × 8 = 약 30만 칸), 주소가 맞지 않는 심볼은
+//   칸마다 dladdr 를 불러 더 느렸다. 이제는 이미지·섹션을 한 번만 훑으면서 후보 주소를 모두
+//   비교하고, 주소 비교가 하나도 안 맞은 심볼이 있을 때만 같은 순회에서 칸당 dladdr 1회로
+//   이름을 대조한다.
+static int vn_rebind_image_batch(const struct mach_header_64 *mh, vn_rebind_spec *specs, int nSpec,
+                                 const char *libPath) {
+    if (!mh || !specs || nSpec <= 0) return 0;
+    if (nSpec > VN_REBIND_MAX_SPECS) nSpec = VN_REBIND_MAX_SPECS;
     const uint8_t *base = (const uint8_t *)mh;
-    int rebound = 0;
-    uintptr_t textVmaddr = 0;
-    BOOL haveText = NO;
     const char *baseName = vn_base_name(libPath);
 
+    uintptr_t textVmaddr = 0;
+    BOOL haveText = NO;
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
         const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
         off += c->cmdsize;
@@ -1903,15 +2073,25 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
     }
     if (!haveText) return 0;
 
-    uintptr_t realMasked = (uintptr_t)realHint & 0x0000FFFFFFFFFFFFULL;
+    uintptr_t realAddr[VN_REBIND_MAX_SPECS];
+    uintptr_t realMasked[VN_REBIND_MAX_SPECS];
+    BOOL active[VN_REBIND_MAX_SPECS];
+    BOOL anyActive = NO;
+    for (int e = 0; e < nSpec; e++) {
+        active[e] = (specs[e].realHint != NULL && specs[e].replacement != NULL);
+        realAddr[e] = (uintptr_t)specs[e].realHint;
+        realMasked[e] = realAddr[e] & 0x0000FFFFFFFFFFFFULL;
+        if (active[e]) anyActive = YES;
+    }
+    if (!anyActive) return 0;
 
+    int rebound = 0;
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
         const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
         off += c->cmdsize;
         if (c->cmd != LC_SEGMENT_64) continue;
         const struct segment_command_64 *seg = (const struct segment_command_64 *)c;
-        BOOL isConst = isConstProtect &&
-                       (strncmp(seg->segname, "__DATA_CONST", 16) == 0 ||
+        BOOL isConst = (strncmp(seg->segname, "__DATA_CONST", 16) == 0 ||
                         strncmp(seg->segname, "__AUTH_CONST", 16) == 0);
         const struct section_64 *sec = (const struct section_64 *)((const uint8_t *)seg +
                                                                    sizeof(struct segment_command_64));
@@ -1924,52 +2104,83 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
 
             uintptr_t start = (uintptr_t)base + ((uintptr_t)sec->addr - textVmaddr);
             size_t count = (size_t)(sec->size / 8);
+
+            // 섹션당 심볼별 최대 64개 — 이전 구현과 동일.
+            size_t hitIdx[VN_REBIND_MAX_SPECS][VN_REBIND_MAX_HITS];
+            int hits[VN_REBIND_MAX_SPECS];
+            memset(hits, 0, sizeof(hits));
+
+            // 1차: 주소 비교만으로 모든 심볼의 슬롯을 한 순회에서 찾는다 (dladdr 호출 없음).
+            for (size_t k = 0; k < count; k++) {
+                uintptr_t cur = 0;
+                memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
+                if (cur == 0) continue;
+                uintptr_t curMasked = cur & 0x0000FFFFFFFFFFFFULL;
+                for (int e = 0; e < nSpec; e++) {
+                    if (!active[e] || hits[e] >= VN_REBIND_MAX_HITS) continue;
+                    if (cur == realAddr[e] || curMasked == realMasked[e]) {
+                        hitIdx[e][hits[e]++] = k;
+                    }
+                }
+            }
+            // 2차(주소가 빗나간 심볼이 있을 때만): 칸마다 dladdr 1회, 이름·라이브러리 대조.
+            //   1차에서 하나도 못 찾은 심볼만 이름으로 찾는다(찾기 시작하면 그 심볼의 추가 슬롯도 계속 누적).
+            BOOL needName[VN_REBIND_MAX_SPECS];
+            int pending = 0;
+            for (int e = 0; e < nSpec; e++) {
+                needName[e] = (active[e] && hits[e] == 0);
+                if (needName[e]) pending++;
+            }
+            if (pending > 0 && baseName && baseName[0]) {
+                for (size_t k = 0; k < count; k++) {
+                    uintptr_t cur = 0;
+                    memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
+                    if (cur == 0) continue;
+                    BOOL already = NO;      // 1차에서 이미 다른(또는 같은) 심볼 슬롯으로 잡힌 칸
+                    for (int e = 0; e < nSpec && !already; e++) {
+                        if (!active[e] || hits[e] == 0) continue;
+                        for (int h = 0; h < hits[e]; h++) {
+                            if (hitIdx[e][h] == k) { already = YES; break; }
+                        }
+                    }
+                    if (already) continue;
+                    Dl_info info;
+                    if (!dladdr((const void *)cur, &info) || !info.dli_sname || !info.dli_fname) continue;
+                    if (!vn_libname_matches(info.dli_fname, baseName)) continue;
+                    for (int e = 0; e < nSpec; e++) {
+                        if (!needName[e] || hits[e] >= VN_REBIND_MAX_HITS) continue;
+                        if (strcmp(info.dli_sname, specs[e].symName) == 0) {
+                            hitIdx[e][hits[e]++] = k;
+                            if (hits[e] == 1) pending--;
+                        }
+                    }
+                    if (pending <= 0) break;
+                }
+            }
+
+            int secHits = 0;
+            for (int e = 0; e < nSpec; e++) secHits += hits[e];
+            if (secHits == 0) continue;
+
             vm_size_t pageSize = vm_page_size;
             vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
             vm_address_t pgEnd = ((vm_address_t)start + (vm_address_t)sec->size + pageSize - 1) &
                                  ~((vm_address_t)pageSize - 1);
-
-            // 1차: 주소 비교만으로 슬롯 찾기 (dladdr 호출 없음 → 시작 경로에서 빠르다)
-            size_t hitIdx[64];
-            int hits = 0;
-            for (size_t k = 0; k < count && hits < 64; k++) {
-                uintptr_t cur = 0;
-                memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
-                if (cur == 0) continue;
-                if (realHint && (cur == (uintptr_t)realHint ||
-                                 (cur & 0x0000FFFFFFFFFFFFULL) == realMasked)) {
-                    hitIdx[hits++] = k;
-                }
-            }
-            // 2차(주소가 빗나갔을 때만): dladdr 로 그 라이브러리의 같은 이름 심볼인지 확인
-            if (hits == 0 && baseName && baseName[0]) {
-                for (size_t k = 0; k < count && hits < 64; k++) {
-                    uintptr_t cur = 0;
-                    memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
-                    if (cur == 0) continue;
-                    Dl_info info;
-                    if (dladdr((const void *)cur, &info) && info.dli_sname &&
-                        strcmp(info.dli_sname, symName) == 0 && info.dli_fname &&
-                        vn_libname_matches(info.dli_fname, baseName)) {
-                        hitIdx[hits++] = k;
-                    }
-                }
-            }
-            if (hits == 0) continue;
-
             if (isConst) {
                 kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg),
                                               FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
                 if (kr != KERN_SUCCESS) continue;   // 이 섹션만 건너뜀 (fail-open)
             }
-            for (int h = 0; h < hits; h++) {
-                uintptr_t *slot = (uintptr_t *)(start + hitIdx[h] * 8);
-                uintptr_t cur = 0;
-                memcpy(&cur, slot, sizeof(cur));
-                if (realOut && *realOut == NULL) *realOut = (void *)cur;
-                uintptr_t newv = (uintptr_t)replacement;
-                memcpy(slot, &newv, sizeof(newv));
-                rebound++;
+            for (int e = 0; e < nSpec; e++) {
+                for (int h = 0; h < hits[e]; h++) {
+                    uintptr_t *slot = (uintptr_t *)(start + hitIdx[e][h] * 8);
+                    uintptr_t cur = 0;
+                    memcpy(&cur, slot, sizeof(cur));
+                    if (specs[e].realOut && *specs[e].realOut == NULL) *specs[e].realOut = (void *)cur;
+                    uintptr_t newv = (uintptr_t)specs[e].replacement;
+                    memcpy(slot, &newv, sizeof(newv));
+                    rebound++;
+                }
             }
             if (isConst) {
                 vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg), FALSE, VM_PROT_READ);
@@ -2012,53 +2223,51 @@ static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
     return (L->prepare_v2 || L->prepare_v3) && L->column_int64 && L->sql && L->column_name;
 }
 
+// (final-fast) 한 lane 의 sqlite3_* 슬롯을 이미지 1회 순회로 전부 리바인딩한다.
+//   L->prepare_v2/prepare_v3 같은 필드에는 dlsym 이 준 주소가 들어 있어 비교에 쓴 뒤,
+//   실제 슬롯에서 캡처한 원본 주소(없으면 그대로)로 되돌려 둔다(이전 구현과 동일).
 static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
                            void *hookPrepare, void *hookV2, void *hookV3,
                            void *hookBind, void *hookColumn,
                            void *hookText, void *hookBytes, void *hookBindText) {
     if (!L || !mh) return;
-    void *cap = NULL;
-    if (L->prepare_v2) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_prepare_v2", hookV2, (void *)L->prepare_v2, L->libName, &cap, 1);
-        if (cap) L->prepare_v2 = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))cap;
-    }
-    if (L->prepare_v3) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_prepare_v3", hookV3, (void *)L->prepare_v3, L->libName, &cap, 1);
-        if (cap) L->prepare_v3 = (int (*)(sqlite3 *, const char *, int, unsigned int,
-                                          sqlite3_stmt **, const char **))cap;
-    }
-    if (L->prepare) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_prepare", hookPrepare, (void *)L->prepare, L->libName, &cap, 1);
-        if (cap) L->prepare = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))cap;
-    }
-    if (L->bind_int64) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_bind_int64", hookBind, (void *)L->bind_int64, L->libName, &cap, 1);
-        if (cap) L->bind_int64 = (int (*)(sqlite3_stmt *, int, long long))cap;
-    }
-    if (L->bind_text) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_bind_text", hookBindText, (void *)L->bind_text, L->libName, &cap, 1);
-        if (cap) L->bind_text = (int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *)))cap;
-    }
-    if (L->column_int64) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_column_int64", hookColumn, (void *)L->column_int64, L->libName, &cap, 1);
-        if (cap) L->column_int64 = (long long (*)(sqlite3_stmt *, int))cap;
-    }
-    if (L->column_text) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_column_text", hookText, (void *)L->column_text, L->libName, &cap, 1);
-        if (cap) L->column_text = (const char *(*)(sqlite3_stmt *, int))cap;
-    }
-    if (L->column_bytes) {
-        cap = NULL;
-        vn_rebind_in_image(mh, "sqlite3_column_bytes", hookBytes, (void *)L->column_bytes, L->libName, &cap, 1);
-        if (cap) L->column_bytes = (int (*)(sqlite3_stmt *, int))cap;
-    }
+    vn_rebind_spec specs[VN_REBIND_MAX_SPECS];
+    int nSpec = 0;
+    void *capPrepare = NULL, *capPrepareV2 = NULL, *capPrepareV3 = NULL;
+    void *capBind = NULL, *capBindText = NULL, *capColumn = NULL, *capText = NULL, *capBytes = NULL;
+
+#define VN_RB_ADD(symStr, field, hookIMP, capVar) do { \
+        if (L->field) { \
+            vn_rebind_spec *sp = &specs[nSpec++]; \
+            sp->symName = symStr; \
+            sp->replacement = (void *)(hookIMP); \
+            sp->realHint = (void *)(L->field); \
+            sp->realOut = &(capVar); \
+        } \
+    } while (0)
+
+    VN_RB_ADD("sqlite3_prepare_v2",   prepare_v2,   hookV2,      capPrepareV2);
+    VN_RB_ADD("sqlite3_prepare_v3",   prepare_v3,   hookV3,      capPrepareV3);
+    VN_RB_ADD("sqlite3_prepare",      prepare,      hookPrepare, capPrepare);
+    VN_RB_ADD("sqlite3_bind_int64",   bind_int64,   hookBind,    capBind);
+    VN_RB_ADD("sqlite3_bind_text",    bind_text,    hookBindText, capBindText);
+    VN_RB_ADD("sqlite3_column_int64", column_int64, hookColumn,  capColumn);
+    VN_RB_ADD("sqlite3_column_text",  column_text,  hookText,    capText);
+    VN_RB_ADD("sqlite3_column_bytes", column_bytes, hookBytes,   capBytes);
+#undef VN_RB_ADD
+
+    if (nSpec <= 0) return;   // 이 lane 에 훅할 심볼이 하나도 없으면 스캔 자체를 건너뛴다
+    vn_rebind_image_batch(mh, specs, nSpec, L->libName);
+
+    if (capPrepareV2) L->prepare_v2 = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))capPrepareV2;
+    if (capPrepareV3) L->prepare_v3 = (int (*)(sqlite3 *, const char *, int, unsigned int,
+                                                sqlite3_stmt **, const char **))capPrepareV3;
+    if (capPrepare)   L->prepare    = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))capPrepare;
+    if (capBind)      L->bind_int64 = (int (*)(sqlite3_stmt *, int, long long))capBind;
+    if (capBindText)  L->bind_text  = (int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *)))capBindText;
+    if (capColumn)    L->column_int64 = (long long (*)(sqlite3_stmt *, int))capColumn;
+    if (capText)      L->column_text  = (const char *(*)(sqlite3_stmt *, int))capText;
+    if (capBytes)     L->column_bytes = (int (*)(sqlite3_stmt *, int))capBytes;
 }
 
 // (v4) 시작 최적화: 이미지 전체를 무겁게 훑지 않고
@@ -2779,8 +2988,11 @@ static void VNHookNotifyChatMessageDeleted(id self, SEL _cmd, id arg) {
 static BOOL VNIsBubbleCellView(UIView *v) {
     if (!v) return NO;
     if (![v isKindOfClass:[UITableViewCell class]] && ![v isKindOfClass:[UICollectionViewCell class]]) return NO;
-    NSString *cn = NSStringFromClass([v class]) ?: @"";
-    return ([cn containsString:@"BubbleCell"] || [cn containsString:@"ChatBubble"]);
+    // (final-fast) NSStringFromClass + containsString 대신 런타임 클래스명 C 문자열 비교(할당 없음).
+    //   런타임 클래스명(맹글 이름)은 NSStringFromClass 와 같은 문자열이다.
+    const char *cn = class_getName(object_getClass(v));
+    if (!cn) return NO;
+    return (strstr(cn, "BubbleCell") != NULL || strstr(cn, "ChatBubble") != NULL);
 }
 
 static UIView *VNFindBubbleCellFromView(UIView *view) {
@@ -2806,10 +3018,10 @@ static BOOL VNTouchIsOnPopupOrControl(UIView *view) {
     UIView *v = view;
     int guard = 0;
     while (v && guard++ < 64) {
-        NSString *cn = NSStringFromClass([v class]) ?: @"";
-        if ([cn containsString:@"Alert"] || [cn containsString:@"ActionSheet"] ||
-            [cn containsString:@"Popover"] || [cn containsString:@"ContextMenu"] ||
-            [cn containsString:@"UIMenu"] || [cn containsString:@"Platter"]) return YES;
+        // (final-fast) 매 터치마다 NSStringFromClass + containsString 6회 대신 C 문자열 비교(할당 없음).
+        const char *cn = class_getName(object_getClass(v));
+        if (cn && (strstr(cn, "Alert") || strstr(cn, "ActionSheet") || strstr(cn, "Popover") ||
+                   strstr(cn, "ContextMenu") || strstr(cn, "UIMenu") || strstr(cn, "Platter"))) return YES;
         if ([v isKindOfClass:[UIControl class]]) return YES;
         v = v.superview;
     }
@@ -2868,11 +3080,38 @@ static UIView *VNFindBubbleCellByPoint(UIWindow *win, UITouch *t) {
 //   UIWindow 가 이미 훅된 뒤라 서브클래스가 sendEvent: 를 상속만 받으면 class_getInstanceMethod 의 IMP 가
 //   이미 VNWindowSendEvent 다 → 그 IMP 를 map 에 '원본'으로 저장하면 재귀하므로, 이 경우엔 서브클래스
 //   method list 에만 같은 IMP 를 얹고 map 에는 넣지 않는다(VNOrigFor 가 상위 UIWindow 항목의 진짜 원본을 찾는다).
-static NSMutableSet<NSString *> *VNWindowHookSeen(void) {
-    static NSMutableSet *s;
+// (final-fast) 훅한 UIWindow 서브클래스 기록 — NSString 집합 대신 Class 포인터 고정 배열(할당 없음).
+#define VN_WINDOW_SEEN_MAX 16
+static Class vnWindowSeenCls[VN_WINDOW_SEEN_MAX];
+static int vnWindowSeenCount = 0;
+static pthread_mutex_t vnWindowSeenLock = PTHREAD_MUTEX_INITIALIZER;
+
+// 처음 보는(아직 훅하지 않은) 클래스면 기록하고 NO, 이미 본 클래스면 YES.
+// 배열이 가득 차면 더 이상 기록하지 않고 YES(중복 훅 반복 방지)를 돌려준다.
+static BOOL VNWindowHookSeenOnce(Class wc) {
+    if (!wc) return YES;
+    pthread_mutex_lock(&vnWindowSeenLock);
+    BOOL seen = NO;
+    for (int i = 0; i < vnWindowSeenCount; i++) {
+        if (vnWindowSeenCls[i] == wc) { seen = YES; break; }
+    }
+    if (!seen) {
+        if (vnWindowSeenCount < VN_WINDOW_SEEN_MAX) {
+            vnWindowSeenCls[vnWindowSeenCount++] = wc;
+        } else {
+            seen = YES;
+        }
+    }
+    pthread_mutex_unlock(&vnWindowSeenLock);
+    return seen;
+}
+
+// (final-fast) UIWindow 클래스 캐시 — sendEvent 마다 NSClassFromString 하지 않는다.
+static Class VNUIWindowClassCached(void) {
+    static Class c;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [NSMutableSet set]; });
-    return s;
+    dispatch_once(&once, ^{ c = objc_getClass("UIWindow"); });
+    return c;
 }
 
 static void VNWindowSendEvent(id self, SEL _cmd, UIEvent *event);   // 아래 정의
@@ -2896,7 +3135,7 @@ static void VNHookWindowSendEventClass(Class c) {
 static int VNScanWindowSubclasses(void) {
     int added = 0;
     @try {
-        Class winCls = NSClassFromString(@"UIWindow");
+        Class winCls = VNUIWindowClassCached();
         UIApplication *app = [UIApplication sharedApplication];
         if (!winCls || !app) return 0;
         NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
@@ -2915,16 +3154,13 @@ static int VNScanWindowSubclasses(void) {
                 }
             }
         } @catch (NSException *e) { }
-        NSMutableSet<NSString *> *seen = VNWindowHookSeen();
         for (UIWindow *w in wins) {
             Class wc = object_getClass(w);
             if (!wc || wc == winCls) continue;
-            NSString *cn = NSStringFromClass(wc) ?: @"";
-            if (cn.length == 0 || [seen containsObject:cn]) continue;
-            [seen addObject:cn];
+            if (VNWindowHookSeenOnce(wc)) continue;
             VNHookWindowSendEventClass(wc);
             added++;
-            VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", cn);
+            VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", NSStringFromClass(wc));
         }
     } @catch (NSException *e) { }
     return added;
@@ -2963,16 +3199,12 @@ static void VNWindowSendEvent(id self, SEL _cmd, UIEvent *event) {
     // 터치 시작(Began)은 원본 sendEvent 로 전달하기 전에 살핀다.
     @try {
         // (v20) object_getClass(self) 가 UIWindow 가 아닌 서브클래스면(상속만 받은 창) 여기서도 그 클래스를 훅한다.
+        // (final-fast) 클래스 캐시 + Class 포인터 배열 — 매 이벤트마다 NSString/집합 조회 없음.
         Class selfCls = object_getClass(self);
-        Class uiWinCls = NSClassFromString(@"UIWindow");
-        if (selfCls && selfCls != uiWinCls) {
-            NSString *scn = NSStringFromClass(selfCls) ?: @"";
-            NSMutableSet<NSString *> *seen = VNWindowHookSeen();
-            if (scn.length > 0 && ![seen containsObject:scn]) {
-                [seen addObject:scn];
-                VNHookWindowSendEventClass(selfCls);
-                VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", scn);
-            }
+        Class uiWinCls = VNUIWindowClassCached();
+        if (selfCls && selfCls != uiWinCls && !VNWindowHookSeenOnce(selfCls)) {
+            VNHookWindowSendEventClass(selfCls);
+            VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", NSStringFromClass(selfCls));
         }
         if (event && event.type == UIEventTypeTouches) {
             NSSet<UITouch *> *touches = event.allTouches;
@@ -3647,7 +3879,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.0 (Final)";
+            cell.detailTextLabel.text = @"Vanish 1.0 (Fast)";
             cell.textLabel.textColor = [UIColor labelColor];
         } else {
             cell.textLabel.text = @"적용 중인 패치";
@@ -3830,13 +4062,12 @@ static void VanishInit(void) {
     BOOL ads = VNBool(kKeyAdsHidden, YES);
     vnOpenChatCollapse = ads;
 
-    // (v17) NSUserDefaults 에 저장된 삭제 (chatId, logId) 를 메모리 미디어 링에 전부 로드
-    //       (SQL GOT 리바인딩·DB 열기 전에 완료되어야 첫 화면부터 배지가 맞다).
-    vn_deleted_store_load();
+    // (final-fast) NSUserDefaults 에 저장된 삭제 (chatId, logId) 2,000건 로드는 constructor 에서 빼고
+    //   아래 메인큐 블록 첫머리(VNHookMediaBadge 보다 먼저)로 옮겼다 — 앱 실행(콜드 스타트)을 막지 않는다.
 
     // (v4) 스플래시 지연 완화: constructor 에서는 꼭 필요한 것만 동기로 건다.
-    //   ① SQLite GOT 리바인딩(GRDB/본문 두 이미지만) — DB 열기 전에 필요해서 여기서 꼭 한다.
-    //   ② 광고 로더/콜백 무력화 — NSClassFromString 훅만. 로그·배열 할당 없음.
+    //   ① SQLite GOT 리바인딩(GRDB/본문 두 이미지만, 이미지당 1회 스캔) — DB 열기 전에 필요해서 여기서 꼭 한다.
+    //   ② 광고 로더/콜백 무력화 — 정적 C 표로 클래스 조회만. 배열/문자열 할당 없음.
     if (vnProjectionEnabled) { VNInstallSQLHooks(); }
     // (v5) 일반채팅 삭제 텍스트: 복호화 직후 배지를 붙이기 위해 KAODatabaseCrypto 클래스 메서드 훅.
     VNHookCryptoDecrypt();
@@ -3848,12 +4079,14 @@ static void VanishInit(void) {
     // 무거운 훅(흔들기 window/application 훅 · 미디어 배지 willDisplayCell 훅)과 요약 로그는
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
     dispatch_async(dispatch_get_main_queue(), ^{
+        // (final-fast) 삭제 저장소 로드 — 첫 채팅목록의 배지가 맞도록 VNHookMediaBadge() 보다 먼저.
+        vn_deleted_store_load();
         VNHookMediaBadge();
         VNHookDeletion();          // (v17/v19/v20) 삭제 감지 훅 (notif 3종 · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
-        NSLog(@"[Vanish] Final ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
+        NSLog(@"[Vanish] Fast ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
               vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip",
               (unsigned long)vn_deleted_store_count());
