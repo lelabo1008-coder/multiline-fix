@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v4
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v5
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -22,6 +22,10 @@
 //                  · v4: type IN/=/NOT IN 비교식에도 마스크(SQL 읽기 투영),
 //                        삭제된 순수 텍스트 메시지 'message' 컬럼 앞에 "[삭제됨] " 표시
 //                        (sqlite3_column_text/bytes 리바인딩, 기본 ON · vanish.deleted.badge)
+//                  · v5: 일반채팅(Message 테이블)은 본문이 암호문이라 SQL 접두사가 안 먹는다
+//                        → 삭제된 일반채팅 텍스트 행의 원본 암호문을 기억해 두고
+//                          KAODatabaseCrypto +decryptWithIdentifier:source: 결과(복호문) 앞에
+//                          "[삭제됨] " 를 붙인다(오픈채팅 OpenChatMessage 는 평문이라 기존 그대로).
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -186,6 +190,37 @@ static BOOL VNIsBizboardCell(UIView *v) {
     return [[cn lowercaseString] containsString:@"bizboard"];
 }
 
+// (v5) 채팅목록 광고 셀(ChatListADCollectionCell / ChatsListAdCell 등)도 접기 대상에 포함.
+static BOOL VNIsAdCellClass(UIView *v) {
+    NSString *cn = [[NSStringFromClass([v class]) lowercaseString] copy];
+    return [cn containsString:@"bizboard"] || [cn containsString:@"adcollectioncell"] ||
+           [cn containsString:@"adcell"] || [cn containsString:@"adtableviewcell"] ||
+           [cn containsString:@"bannerad"];
+}
+
+#pragma mark - 0) Swift 저장 프로퍼티(ObjC 런타임 ivar) 읽기 도우미 (v5)
+
+// 카카오톡 26.11.0 의 Swift 클래스들은 저장 프로퍼티가 모두 ObjC 런타임 ivar 로
+// 등록돼 있다(실측: UserMessageCellView.message, ChatMessage.record, MessageRecord.serverLogID,
+// ChatListBizboardController.heightConstraint, MoreTabLocalBizboardViewModel._estimatedHeight …).
+// 런타임 API 로 이름만으로 읽고, 필요한 double 하나를 0 으로 만들 수 있다.
+static Ivar VNFindIvar(id obj, const char *name) {
+    if (!obj) return NULL;
+    for (Class c = object_getClass(obj); c; c = class_getSuperclass(c)) {
+        Ivar iv = class_getInstanceVariable(c, name);
+        if (iv) return iv;
+    }
+    return NULL;
+}
+
+static id VNGetObjectIvar(id obj, const char *name) {
+    Ivar iv = VNFindIvar(obj, name);
+    if (!iv) return nil;
+    void *slot = (char *)(__bridge void *)obj + ivar_getOffset(iv);
+    void *v = *(void **)slot;
+    return (__bridge id)v;
+}
+
 static void VNHookMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return;
     IMP prev = VNAddOverride(cls, sel, newIMP);
@@ -209,10 +244,10 @@ static BOOL VNViewContainsAdFit(UIView *v, int depth) {
 
 static void VNBizCollapse(UIView *v) {
     if (!v) return;
-    // 비즈보드(배너 광고) 셀만 접는다. 웹뷰를 품은 셀(이벤트/콘텐츠)은 절대 건드리지 않는다.
+    // 비즈보드·광고 셀만 접는다. 웹뷰를 품은 셀(이벤트/콘텐츠)은 절대 건드리지 않는다.
     if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
         if (VNViewContainsWebView(v, 0)) return;
-        if (!VNIsBizboardCell(v) && !VNViewContainsAdFit(v, 0)) return;
+        if (!VNIsAdCellClass(v) && !VNViewContainsAdFit(v, 0)) return;
     }
     v.hidden = YES;
     v.alpha = 0.0;
@@ -250,12 +285,29 @@ static id VNBizCellFitting(id self, SEL _cmd, UICollectionViewLayoutAttributes *
     return ret;
 }
 
+// (v5) 이 뷰에 걸린 '단독 높이 제약'(firstItem==v, secondItem==nil, height) 상수를 0 으로.
+// 다른 뷰와 얽힌 제약은 건드리지 않는다.
+static void VNZeroHeightConstraints(UIView *v) {
+    if (!v) return;
+    NSMutableArray<NSLayoutConstraint *> *all = [NSMutableArray array];
+    [all addObjectsFromArray:v.constraints];
+    if (v.superview) [all addObjectsFromArray:v.superview.constraints];
+    for (NSLayoutConstraint *c in all) {
+        if (c.firstItem == v && c.secondItem == nil &&
+            c.firstAttribute == NSLayoutAttributeHeight &&
+            c.relation == NSLayoutRelationEqual && c.constant > 0.0) {
+            c.constant = 0.0;
+        }
+    }
+}
+
 static void VNAdViewDidMoveToSuperview(id self, SEL _cmd) {
     IMP orig = VNOrigFor(self, _cmd);
     if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
     UIView *v = (UIView *)self;
     v.hidden = YES;
     v.alpha = 0.0;
+    VNZeroHeightConstraints(v);
     if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
         objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
@@ -268,6 +320,7 @@ static void VNCollapseForce(UIView *v) {
     if (!v) return;
     v.hidden = YES;
     v.alpha = 0.0;
+    VNZeroHeightConstraints(v);
     if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
         objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
@@ -276,6 +329,10 @@ static void VNCollapseForce(UIView *v) {
     }
 }
 
+// 참고(v5): MoreTabLocalBizboardViewModel / MoreTabNativeADViewModel 의 `_estimatedHeight` 는
+// Combine `@Published<CGFloat>` 백업 저장소(typeref 실측 확인)라 raw double 0 으로 덮어쓰면
+// 안 된다(스토리지 포인터가 깨짐). SwiftUI 자리 접기는 Swift 쪽 함수 훅/패치가 필요해 보류.
+//
 // (v4) 더보기 탭 중간 광고 컨테이너(LocalBizboardUIView / NativeADUIView) 전용.
 // SwiftUI representable 로 들어가는 UIView 라서 hidden/alpha 만으로는 자리가 안 줄고,
 // 크기 측정(intrinsicContentSize / sizeThatFits:)과 높이 제약까지 0 으로 만들어야
@@ -311,6 +368,7 @@ static void VNHookAdViewClasses(void) {
     NSArray *containerNames = @[
         @"_TtC7MoreTab19LocalBizboardUIView",
         @"_TtC7MoreTab14NativeADUIView",
+        @"_TtC8OpenLink20OpenChatBizBoardView",   // (v5) '지금 → 오픈채팅' 탭 상단 배너 자리
     ];
     for (NSString *name in containerNames) {
         Class cls = NSClassFromString(name);
@@ -334,6 +392,9 @@ static void VNCollapseAdViews(void) {
         @"_TtC9KakaoTalk18GlobalBizBoardCell",
         @"_TtC23FriendsFeedPresentation29FriendsListGlobalBizboardCell",
         @"_TtC23FriendsFeedPresentation31FriendsBirthdayListBizboardCell",
+        @"_TtC9KakaoTalk24ChatListADCollectionCell",   // (v5) 채팅 탭 상단 AD 셀
+        @"_TtC9KakaoTalk15ChatsListAdCell",              // (v5)
+        @"_TtC8OpenLink28OpenChatsFeedADTableViewCell",  // (v5) 오픈채팅 피드 AD 셀
     ];
     int hooked = 0;
     for (NSString *name in cellNames) {
@@ -348,6 +409,36 @@ static void VNCollapseAdViews(void) {
         hooked++;
     }
     NSLog(@"[Vanish] bizboard cells collapsed — %d hooked", hooked);
+}
+
+// (v5) 채팅 탭 상단 공백: ChatListViewController 의 bizboardController 가 들고 있는
+// heightConstraint(배너 자리 높이)를 0 으로 접는다. ChatListBizboardController /
+// ChatListViewController 는 순수 Swift 라 스위즐 불가지만, 저장 프로퍼티가
+// ObjC 런타임 ivar(bizboardController, heightConstraint)로 등록돼 있어 꺼내 쓸 수 있다.
+static void VNChatListDidLayout(id self, SEL _cmd) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    if (!VNBool(kKeyAdsHidden, YES)) return;
+    id bc = VNGetObjectIvar(self, "bizboardController");
+    if (!bc) return;
+    id con = VNGetObjectIvar(bc, "heightConstraint");
+    if ([con isKindOfClass:[NSLayoutConstraint class]]) {
+        NSLayoutConstraint *c = (NSLayoutConstraint *)con;
+        if (c.constant != 0.0) {
+            c.constant = 0.0;
+            if ([self isKindOfClass:[UIViewController class]]) {
+                [(UIViewController *)self view] setNeedsLayout;
+            }
+        }
+    }
+}
+
+static void VNCollapseChatTabSpaces(void) {
+    Class cls = NSClassFromString(@"_TtC9KakaoTalk22ChatListViewController");
+    if (cls) {
+        VNHookMethod(cls, @selector(viewDidLayoutSubviews), (IMP)VNChatListDidLayout);
+    }
+    NSLog(@"[Vanish] chat-tab layout hook — %@", cls ? @"ok" : @"skip");
 }
 
 #pragma mark - 2) 삭제된 메시지 읽기 투영 (SQLite GOT 리바인딩)
@@ -387,6 +478,7 @@ static int vnBindNeutralized = 0;
 static int vnTypePredicateRewrites = 0;
 static int vnTypePredicateLogs = 0;
 static int vnBadgeApplied = 0;
+static int vnBadgeCaptured = 0;
 static int vnReboundSlots = 0;
 static BOOL vnLaneGRDBReady = NO;
 static BOOL vnLaneMainReady = NO;
@@ -939,18 +1031,110 @@ static int vn_type_column(vn_lane *L, sqlite3_stmt *stmt) {
     return found;
 }
 
-static BOOL vn_badge_applicable(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
-    if (!vnProjectionEnabled || !vnBadgeEnabled || !L || !stmt) return NO;
-    if (!L->column_name || !L->column_int64 || !L->column_text) return NO;
-    if (!vn_colname_is(L->column_name(stmt, iCol), "message")) return NO;
+// (v5) 배지 적용 구분
+//   OpenChatMessage  : 본문이 평문 → SQL 컬럼에서 바로 "[삭제됨] " 접두사
+//   Message(일반채팅): 본문이 암호문 → 원본 문자열을 기억해 두고, 앱이
+//                      +[KAODatabaseCrypto decryptWithIdentifier:source:] 로 복호화한 뒤 접두사
+//   (근거: 26.11.0 의 일반 방 읽기는 kind==0 일 때 KAODatabaseCrypto 로 본문을 복호화한다)
+typedef NS_ENUM(int, VNBadgeKind) {
+    VNBadgeNone = 0,
+    VNBadgeOpenChatPrefix = 1,
+    VNBadgeNormalEncrypted = 2,
+};
+
+static BOOL vn_sql_has_openchat(const char *sql) {
+    if (!sql) return NO;
+    return vn_has_ci(sql, strlen(sql), "openchatmessage");
+}
+
+static VNBadgeKind vn_badge_kind(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
+    if (!vnProjectionEnabled || !vnBadgeEnabled || !L || !stmt) return VNBadgeNone;
+    if (!L->column_name || !L->column_int64 || !L->column_text) return VNBadgeNone;
+    if (!vn_colname_is(L->column_name(stmt, iCol), "message")) return VNBadgeNone;
     const char *sql = vn_stmt_sql(L, stmt);
-    if (!sql || !vn_sql_is_message_read(sql)) return NO;
+    if (!sql || !vn_sql_is_message_read(sql)) return VNBadgeNone;
     int ti = vn_type_column(L, stmt);
-    if (ti < 0 || ti == iCol) return NO;
+    if (ti < 0 || ti == iCol) return VNBadgeNone;
     long long t = L->column_int64(stmt, ti);        // 원본(0x4000 마스킹 전) 값
-    if ((t & 0x4000LL) == 0) return NO;             // 삭제 비트 없음
-    if ((t & 0x3fffLL) != 1) return NO;             // 순수 텍스트 메시지만
-    return YES;
+    if ((t & 0x4000LL) == 0) return VNBadgeNone;    // 삭제 비트 없음
+    if ((t & 0x3fffLL) != 1) return VNBadgeNone;    // 순수 텍스트 메시지만
+    return vn_sql_has_openchat(sql) ? VNBadgeOpenChatPrefix : VNBadgeNormalEncrypted;
+}
+
+// ---- v5: 일반채팅 삭제 텍스트의 원본(암호문) 문자열 기억 레지스트리 ----
+static NSMutableSet<NSString *> *vnDeletedSources = nil;
+static NSMutableArray<NSString *> *vnDeletedSourceOrder = nil;
+static const NSUInteger vnDeletedSourceMax = 512;
+
+static NSObject *vnSrcLockObj(void) {
+    static NSObject *o = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ o = [NSObject new]; });
+    return o;
+}
+
+static void vn_register_deleted_source(const char *txt, int len) {
+    if (!txt || len <= 0) return;
+    NSString *s = [[NSString alloc] initWithBytes:txt length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+    if (!s || s.length == 0) return;
+    @synchronized(vnSrcLockObj()) {
+        if (!vnDeletedSources) {
+            vnDeletedSources = [NSMutableSet set];
+            vnDeletedSourceOrder = [NSMutableArray array];
+        }
+        if ([vnDeletedSources containsObject:s]) return;
+        if (vnDeletedSourceOrder.count >= vnDeletedSourceMax) {
+            NSString *old = vnDeletedSourceOrder.firstObject;
+            if (old) {
+                [vnDeletedSourceOrder removeObjectAtIndex:0];
+                [vnDeletedSources removeObject:old];
+            }
+        }
+        [vnDeletedSourceOrder addObject:s];
+        [vnDeletedSources addObject:s];
+    }
+    int k = __atomic_fetch_add(&vnBadgeCaptured, 1, __ATOMIC_RELAXED);
+    if (k < 6) NSLog(@"[Vanish][SQL] normal-chat deleted source captured (len %d)", len);
+}
+
+static BOOL vn_is_deleted_source(NSString *s) {
+    if (!s) return NO;
+    BOOL found = NO;
+    @synchronized(vnSrcLockObj()) {
+        found = vnDeletedSources ? [vnDeletedSources containsObject:s] : NO;
+    }
+    return found;
+}
+
+// ---- v5: KAODatabaseCrypto +decryptWithIdentifier:source: 훅 ----
+// 일반채팅(Message) 본문은 저장값이 암호문이라, 앱이 복호화한 '뒤'에 접두사를 붙여야 한다.
+typedef id (*VNCryptIMP)(id, SEL, id, id);
+static VNCryptIMP vnCryptOrig = NULL;
+static BOOL vnCryptHooked = NO;
+
+static id vn_decrypt_source_impl(id self, SEL _cmd, id identifier, id source) {
+    id plain = vnCryptOrig ? vnCryptOrig(self, _cmd, identifier, source) : nil;
+    if (!vnProjectionEnabled || !vnBadgeEnabled || !plain) return plain;
+    if (![plain isKindOfClass:[NSString class]] || ![source isKindOfClass:[NSString class]]) return plain;
+    NSString *ps = (NSString *)plain;
+    if (ps.length == 0 || [ps hasPrefix:@"[삭제됨] "]) return plain;
+    if (!vn_is_deleted_source((NSString *)source)) return plain;
+    int k = __atomic_fetch_add(&vnBadgeApplied, 1, __ATOMIC_RELAXED);
+    if (k < 6) NSLog(@"[Vanish][SQL] deleted badge applied after decrypt (len %lu)", (unsigned long)ps.length);
+    return [@"[삭제됨] " stringByAppendingString:ps];
+}
+
+static void VNHookCryptoDecrypt(void) {
+    if (vnCryptHooked) return;
+    Class cls = NSClassFromString(@"KAODatabaseCrypto");
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(@"decryptWithIdentifier:source:");
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return;
+    vnCryptOrig = (VNCryptIMP)method_getImplementation(m);
+    if (!vnCryptOrig) return;
+    method_setImplementation(m, (IMP)vn_decrypt_source_impl);
+    vnCryptHooked = YES;
 }
 
 static BOOL vn_badge_text_ok(const char *txt, int len) {
@@ -983,8 +1167,15 @@ static char *vn_badge_wrap(const char *txt, int len, int *outLen) {
 static const char *vn_column_text_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
     if (!L->column_text) return NULL;
     const char *txt = L->column_text(stmt, iCol);
-    if (!txt || !vn_badge_applicable(L, stmt, iCol)) return txt;
+    if (!txt) return txt;
+    VNBadgeKind kind = vn_badge_kind(L, stmt, iCol);
+    if (kind == VNBadgeNone) return txt;
     int len = L->column_bytes ? L->column_bytes(stmt, iCol) : (int)strlen(txt);
+    if (kind == VNBadgeNormalEncrypted) {
+        // 일반채팅: 암호문 원본은 건드리지 않고 기억만 해 둔다(복호화 후 접두사).
+        if (len > 0 && (size_t)len <= VN_BADGE_MAX_BYTES) vn_register_deleted_source(txt, len);
+        return txt;
+    }
     if (!vn_badge_text_ok(txt, len)) return txt;
     int outLen = 0;
     char *wrapped = vn_badge_wrap(txt, len, &outLen);
@@ -996,7 +1187,8 @@ static const char *vn_column_text_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol)
 
 static int vn_column_bytes_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
     int bytes = L->column_bytes ? L->column_bytes(stmt, iCol) : 0;
-    if (!vn_badge_applicable(L, stmt, iCol) || !L->column_text) return bytes;
+    // SQL 단계에서 접두사를 실제로 붙이는 경우(오픈채팅 평문)에만 길이를 보정한다.
+    if (vn_badge_kind(L, stmt, iCol) != VNBadgeOpenChatPrefix || !L->column_text) return bytes;
     const char *txt = L->column_text(stmt, iCol);
     if (!vn_badge_text_ok(txt, bytes)) return bytes;
     return bytes + VN_BADGE_PREFIX_LEN;
@@ -1379,7 +1571,7 @@ static void VNInstallSQLHooks(void) {
             cell.accessoryView = sw;
         } else {
             cell.textLabel.text = @"삭제된 메시지 [삭제됨] 표시";
-            cell.detailTextLabel.text = @"상대가 삭제한 텍스트 메시지 앞에 [삭제됨] 표시";
+            cell.detailTextLabel.text = @"상대가 삭제한 텍스트 메시지 앞에 [삭제됨] 표시 (일반채팅은 복호화 후 적용)";
             UISwitch *sw = [[UISwitch alloc] init];
             sw.on = VNBool(kKeyBadge, YES);
             sw.tag = 102;
@@ -1405,7 +1597,7 @@ static void VNInstallSQLHooks(void) {
     } else {
         cell.textLabel.text = (indexPath.row == 0) ? @"버전" : @"적용 중인 패치";
         cell.detailTextLabel.text = (indexPath.row == 0)
-            ? @"Vanish 0.5 (SQL 투영 + 타입필터 + 삭제표시)"
+            ? @"Vanish 0.6 (SQL 투영 + 타입필터 + 삭제표시 + 복호화 배지)"
             : @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
         cell.textLabel.textColor = [UIColor labelColor];
     }
@@ -1584,6 +1776,8 @@ static void VanishInit(void) {
     //   ② 광고 로더/콜백 무력화 + 광고 뷰·더보기 광고 컨테이너 접기 — NSClassFromString 훅만.
     //      로그·배열 할당 없음.
     if (vnProjectionEnabled) { VNInstallSQLHooks(); }
+    // (v5) 일반채팅 삭제 텍스트: 복호화 직후 배지를 붙이기 위해 KAODatabaseCrypto 클래스 메서드 훅.
+    VNHookCryptoDecrypt();
     int adHooks = 0;
     if (ads) {
         adHooks = VNHideAds();
@@ -1594,10 +1788,13 @@ static void VanishInit(void) {
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
     // 첫 레이아웃 전에 실행되므로 셀/컨테이너 훅은 제때 걸린다.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (ads) { VNCollapseAdViews(); }
+        if (ads) {
+            VNCollapseAdViews();
+            VNCollapseChatTabSpaces();
+        }
         VNInstallShakeHooks();
-        NSLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@",
+        NSLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
-              vnReboundSlots, vnBadgeEnabled ? @"on" : @"off");
+              vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip");
     });
 }
