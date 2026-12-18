@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v5
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v6
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -26,6 +26,12 @@
 //                        → 삭제된 일반채팅 텍스트 행의 원본 암호문을 기억해 두고
 //                          KAODatabaseCrypto +decryptWithIdentifier:source: 결과(복호문) 앞에
 //                          "[삭제됨] " 를 붙인다(오픈채팅 OpenChatMessage 는 평문이라 기존 그대로).
+//                  · v6: 사진·동영상(미디어) 말풍선 [삭제됨] 배지 — 삭제된 미디어 행의
+//                        (chatId, serverLogId) 를 SQL 읽기 시점에 레지스트리에 기록하고,
+//                        ChattingTableViewController -tableView:willDisplayCell:forRowAtIndexPath:
+//                        에서 셀의 MediaMessageCellView → ChatMessage.record 로 (chatID, serverLogID)를
+//                        읽어 레지스트리에 있으면 말풍선 우상단에 라벨(tag 919191)을 표시한다.
+//                        (v3~v5 의 공백 접기 추측 훅들은 실효가 없어 모두 제거함)
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -37,6 +43,7 @@
 #include <ctype.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <mach/mach.h>
@@ -155,7 +162,7 @@ static int VNHideAds(void) {
     return hooked;
 }
 
-#pragma mark - 1-b) 광고 뷰·비즈보드 셀 접기 (채팅 목록 상단 여백)
+#pragma mark - 1-b) 런타임 메서드 훅 도우미
 
 static NSMutableDictionary<NSString *, NSValue *> *VNOrigIMPMap(void) {
     static NSMutableDictionary *m;
@@ -175,52 +182,6 @@ static IMP VNOrigFor(id obj, SEL sel) {
     return NULL;
 }
 
-static BOOL VNViewContainsWebView(UIView *v, int depth) {
-    if (!v || depth > 6) return NO;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn containsString:@"WebView"] || [cn containsString:@"WebContent"]) return YES;
-    for (UIView *sub in v.subviews) {
-        if (VNViewContainsWebView(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
-static BOOL VNIsBizboardCell(UIView *v) {
-    NSString *cn = NSStringFromClass([v class]);
-    return [[cn lowercaseString] containsString:@"bizboard"];
-}
-
-// (v5) 채팅목록 광고 셀(ChatListADCollectionCell / ChatsListAdCell 등)도 접기 대상에 포함.
-static BOOL VNIsAdCellClass(UIView *v) {
-    NSString *cn = [[NSStringFromClass([v class]) lowercaseString] copy];
-    return [cn containsString:@"bizboard"] || [cn containsString:@"adcollectioncell"] ||
-           [cn containsString:@"adcell"] || [cn containsString:@"adtableviewcell"] ||
-           [cn containsString:@"bannerad"];
-}
-
-#pragma mark - 0) Swift 저장 프로퍼티(ObjC 런타임 ivar) 읽기 도우미 (v5)
-
-// 카카오톡 26.11.0 의 Swift 클래스들은 저장 프로퍼티가 모두 ObjC 런타임 ivar 로
-// 등록돼 있다(실측: UserMessageCellView.message, ChatMessage.record, MessageRecord.serverLogID,
-// ChatListBizboardController.heightConstraint, MoreTabLocalBizboardViewModel._estimatedHeight …).
-// 런타임 API 로 이름만으로 읽고, 필요한 double 하나를 0 으로 만들 수 있다.
-static Ivar VNFindIvar(id obj, const char *name) {
-    if (!obj) return NULL;
-    for (Class c = object_getClass(obj); c; c = class_getSuperclass(c)) {
-        Ivar iv = class_getInstanceVariable(c, name);
-        if (iv) return iv;
-    }
-    return NULL;
-}
-
-static id VNGetObjectIvar(id obj, const char *name) {
-    Ivar iv = VNFindIvar(obj, name);
-    if (!iv) return nil;
-    void *slot = (char *)(__bridge void *)obj + ivar_getOffset(iv);
-    void *v = *(void **)slot;
-    return (__bridge id)v;
-}
-
 static void VNHookMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return;
     IMP prev = VNAddOverride(cls, sel, newIMP);
@@ -230,216 +191,13 @@ static void VNHookMethod(Class cls, SEL sel, IMP newIMP) {
     }
 }
 
-static char kVBizCollapsedKey;
-
-static BOOL VNViewContainsAdFit(UIView *v, int depth) {
-    if (!v || depth > 6) return NO;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn hasPrefix:@"_TtC7AdFitPM"]) return YES;
-    for (UIView *sub in v.subviews) {
-        if (VNViewContainsAdFit(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
-static void VNBizCollapse(UIView *v) {
-    if (!v) return;
-    // 비즈보드·광고 셀만 접는다. 웹뷰를 품은 셀(이벤트/콘텐츠)은 절대 건드리지 않는다.
-    if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
-        if (VNViewContainsWebView(v, 0)) return;
-        if (!VNIsAdCellClass(v) && !VNViewContainsAdFit(v, 0)) return;
-    }
-    v.hidden = YES;
-    v.alpha = 0.0;
-    if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
-        objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
-        c.priority = 999.0;   // 자체 사이징 테이블/컬렉션에서 행 높이를 0 으로 당긴다
-        c.active = YES;
-    }
-}
-
-static void VNBizCellLayout(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    VNBizCollapse((UIView *)self);
-}
-
-static void VNBizCellDidMove(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    VNBizCollapse((UIView *)self);
-}
-
-static id VNBizCellFitting(id self, SEL _cmd, UICollectionViewLayoutAttributes *attrs) {
-    IMP orig = VNOrigFor(self, _cmd);
-    id ret = attrs;
-    if (orig) ret = ((id (*)(id, SEL, id))orig)(self, _cmd, attrs);
-    if ([ret isKindOfClass:[UICollectionViewLayoutAttributes class]]) {
-        UICollectionViewLayoutAttributes *a = (UICollectionViewLayoutAttributes *)ret;
-        CGRect f = a.frame;
-        f.size.height = 0;
-        a.frame = f;
-        a.size = CGSizeMake(a.size.width, 0);
-    }
-    return ret;
-}
-
-// (v5) 이 뷰에 걸린 '단독 높이 제약'(firstItem==v, secondItem==nil, height) 상수를 0 으로.
-// 다른 뷰와 얽힌 제약은 건드리지 않는다.
-static void VNZeroHeightConstraints(UIView *v) {
-    if (!v) return;
-    NSMutableArray<NSLayoutConstraint *> *all = [NSMutableArray array];
-    [all addObjectsFromArray:v.constraints];
-    if (v.superview) [all addObjectsFromArray:v.superview.constraints];
-    for (NSLayoutConstraint *c in all) {
-        if (c.firstItem == v && c.secondItem == nil &&
-            c.firstAttribute == NSLayoutAttributeHeight &&
-            c.relation == NSLayoutRelationEqual && c.constant > 0.0) {
-            c.constant = 0.0;
-        }
-    }
-}
-
-static void VNAdViewDidMoveToSuperview(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    UIView *v = (UIView *)self;
-    v.hidden = YES;
-    v.alpha = 0.0;
-    VNZeroHeightConstraints(v);
-    if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
-        objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
-        c.priority = 999.0;
-        c.active = YES;
-    }
-}
-
-static void VNCollapseForce(UIView *v) {
-    if (!v) return;
-    v.hidden = YES;
-    v.alpha = 0.0;
-    VNZeroHeightConstraints(v);
-    if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
-        objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
-        c.priority = 999.0;
-        c.active = YES;
-    }
-}
-
-// 참고(v5): MoreTabLocalBizboardViewModel / MoreTabNativeADViewModel 의 `_estimatedHeight` 는
-// Combine `@Published<CGFloat>` 백업 저장소(typeref 실측 확인)라 raw double 0 으로 덮어쓰면
-// 안 된다(스토리지 포인터가 깨짐). SwiftUI 자리 접기는 Swift 쪽 함수 훅/패치가 필요해 보류.
-//
-// (v4) 더보기 탭 중간 광고 컨테이너(LocalBizboardUIView / NativeADUIView) 전용.
-// SwiftUI representable 로 들어가는 UIView 라서 hidden/alpha 만으로는 자리가 안 줄고,
-// 크기 측정(intrinsicContentSize / sizeThatFits:)과 높이 제약까지 0 으로 만들어야
-// 중간 공백이 사라진다.
-static void VNAdContainerLayout(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    VNCollapseForce((UIView *)self);
-}
-
-static void VNAdContainerMoved(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    VNCollapseForce((UIView *)self);
-}
-
-static CGSize VNZeroIntrinsicSize(id self, SEL _cmd) { CGSize z = {0, 0}; return z; }
-static CGSize VNZeroSizeThatFits(id self, SEL _cmd, CGSize size) { CGSize z = {0, 0}; return z; }
-
-// (v4) constructor 에서 가볍게 거는 훅 — 광고 뷰 자체 + 더보기 탭 광고 컨테이너.
-// NSClassFromString + method_setImplementation 몇 개뿐이라 스플래시에 부담이 없다.
-static void VNHookAdViewClasses(void) {
-    NSArray *viewNames = @[
-        @"_TtC7AdFitPM23AdFitGlobalBannerAdView",
-        @"_TtC7AdFitPM17AdFitBannerAdView",
-        @"_TtC7AdFitPM14BizBoardAdView",
-        @"_TtC7AdFitPM16BizBoardTemplate",        // 더보기 지역 비즈보드(LocalBizboardUIView 내부)
-    ];
-    for (NSString *name in viewNames) {
-        Class cls = NSClassFromString(name);
-        if (cls) VNHookMethod(cls, @selector(didMoveToSuperview), (IMP)VNAdViewDidMoveToSuperview);
-    }
-    NSArray *containerNames = @[
-        @"_TtC7MoreTab19LocalBizboardUIView",
-        @"_TtC7MoreTab14NativeADUIView",
-        @"_TtC8OpenLink20OpenChatBizBoardView",   // (v5) '지금 → 오픈채팅' 탭 상단 배너 자리
-    ];
-    for (NSString *name in containerNames) {
-        Class cls = NSClassFromString(name);
-        if (!cls) continue;
-        VNHookMethod(cls, @selector(layoutSubviews), (IMP)VNAdContainerLayout);
-        VNHookMethod(cls, @selector(didMoveToSuperview), (IMP)VNAdContainerMoved);
-        VNHookMethod(cls, @selector(intrinsicContentSize), (IMP)VNZeroIntrinsicSize);
-        VNHookMethod(cls, @selector(sizeThatFits:), (IMP)VNZeroSizeThatFits);
-    }
-}
-
-// (v4) 메인큐로 미뤄 부르는 비즈보드 셀 접기 훅 — 채팅 목록/친구 목록 위쪽에 남는 "빈 자리"의 주인.
-// 셀 선택자 layoutSubviews / didMoveToSuperview 는 광고 뷰를 품고 있을 때만 접는다.
-static void VNCollapseAdViews(void) {
-    NSArray *cellNames = @[
-        @"_TtC11TalkAppBase23ChatsGlobalBizboardCell",
-        @"_TtC11TalkAppBase22BizboardCollectionCell",
-        @"_TtC11TalkAppBase41BizboardCollectionCellWithoutSoundManager",
-        @"_TtC11TalkAppBase28GlobalBizboardCollectionCell",
-        @"_TtC11TalkAppBase12BizboardCell",
-        @"_TtC9KakaoTalk18GlobalBizBoardCell",
-        @"_TtC23FriendsFeedPresentation29FriendsListGlobalBizboardCell",
-        @"_TtC23FriendsFeedPresentation31FriendsBirthdayListBizboardCell",
-        @"_TtC9KakaoTalk24ChatListADCollectionCell",   // (v5) 채팅 탭 상단 AD 셀
-        @"_TtC9KakaoTalk15ChatsListAdCell",              // (v5)
-        @"_TtC8OpenLink28OpenChatsFeedADTableViewCell",  // (v5) 오픈채팅 피드 AD 셀
-    ];
-    int hooked = 0;
-    for (NSString *name in cellNames) {
-        Class cls = NSClassFromString(name);
-        if (!cls) continue;
-        VNHookMethod(cls, @selector(layoutSubviews), (IMP)VNBizCellLayout);
-        VNHookMethod(cls, @selector(didMoveToSuperview), (IMP)VNBizCellDidMove);
-        if ([cls isSubclassOfClass:[UICollectionViewCell class]]) {
-            VNHookMethod(cls, @selector(preferredLayoutAttributesFittingAttributes:),
-                         (IMP)VNBizCellFitting);
-        }
-        hooked++;
-    }
-    NSLog(@"[Vanish] bizboard cells collapsed — %d hooked", hooked);
-}
-
-// (v5) 채팅 탭 상단 공백: ChatListViewController 의 bizboardController 가 들고 있는
-// heightConstraint(배너 자리 높이)를 0 으로 접는다. ChatListBizboardController /
-// ChatListViewController 는 순수 Swift 라 스위즐 불가지만, 저장 프로퍼티가
-// ObjC 런타임 ivar(bizboardController, heightConstraint)로 등록돼 있어 꺼내 쓸 수 있다.
-static void VNChatListDidLayout(id self, SEL _cmd) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    if (!VNBool(kKeyAdsHidden, YES)) return;
-    id bc = VNGetObjectIvar(self, "bizboardController");
-    if (!bc) return;
-    id con = VNGetObjectIvar(bc, "heightConstraint");
-    if ([con isKindOfClass:[NSLayoutConstraint class]]) {
-        NSLayoutConstraint *c = (NSLayoutConstraint *)con;
-        if (c.constant != 0.0) {
-            c.constant = 0.0;
-            if ([self isKindOfClass:[UIViewController class]]) {
-                [[(UIViewController *)self view] setNeedsLayout];
-            }
-        }
-    }
-}
-
-static void VNCollapseChatTabSpaces(void) {
-    Class cls = NSClassFromString(@"_TtC9KakaoTalk22ChatListViewController");
-    if (cls) {
-        VNHookMethod(cls, @selector(viewDidLayoutSubviews), (IMP)VNChatListDidLayout);
-    }
-    NSLog(@"[Vanish] chat-tab layout hook — %@", cls ? @"ok" : @"skip");
-}
+// (v6) v3~v5 에서 탭 공백(채팅 탭 상단 · 오픈채팅 탭 위/아래 · 더보기 중간)을 줄이려고
+// 넣었던 추측성 뷰 접기 훅(비즈보드 셀 8종 hidden/height 제약, ChatListViewController
+// bizboardController.heightConstraint, MoreTab 광고 컨테이너 접기, OpenChatBizBoardView
+// 접기, 광고 셀 preferredLayoutAttributesFittingAttributes 등)은 실기기에서 효과가
+// 없었고 실제 높이를 정하는 지점(테이블 delegate 높이 반환 / Swift 레이아웃)도 아니어서
+// 모두 제거했다. 남은 훅은 클래스·메서드·오프셋이 메타데이터/디스어셈블리로 확인된
+// 것(광고 로더 차단, SQL 투영, 복호화 배지, 미디어 배지, 흔들기 메뉴)만 건다.
 
 #pragma mark - 2) 삭제된 메시지 읽기 투영 (SQLite GOT 리바인딩)
 
@@ -946,6 +704,96 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
     return rc;
 }
 
+// ── (v6) 삭제된 사진·동영상(미디어) 행 레지스트리 ─────────────────────
+// SQL 로 Message/OpenChatMessage 행을 읽을 때, 원본 type 에 삭제 비트(0x4000)가 있고
+// 기본 타입이 텍스트(1)가 아니면 그 행의 (chatId, serverLogId) 를 기억해 둔다.
+// (열 이름은 앱 스키마 실측: chatId / serverLogId — schema: CREATE TABLE Message(... chatId integer, serverLogId integer UNIQUE ...))
+// 이후 셀 표시 시점에 ChatMessage.record → MessageRecord 의 (chatID, serverLogID) 로 조회한다.
+//   · kind: 0 = Message(일반채팅), 1 = OpenChatMessage(오픈채팅) — SQL 에 openchatmessage 포함 여부
+//   · chat 을 SELECT 목록에서 못 읽은 경우(0)에는 log 로만 매칭한다.
+#define VN_MEDIA_RING 4096
+
+typedef struct {
+    long long chat;
+    long long log;
+    int kind;
+} vn_media_key;
+
+static vn_media_key *vnMediaRing = NULL;
+static int vnMediaCount = 0;
+static int vnMediaNext = 0;
+static int vnMediaCaptured = 0;
+static pthread_mutex_t vnMediaLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vn_media_add(long long chat, long long log, int kind) {
+    if (log <= 0) return;
+    pthread_mutex_lock(&vnMediaLock);
+    if (!vnMediaRing) {
+        vnMediaRing = (vn_media_key *)calloc(VN_MEDIA_RING, sizeof(vn_media_key));
+        if (!vnMediaRing) { pthread_mutex_unlock(&vnMediaLock); return; }
+    }
+    for (int i = 0; i < vnMediaCount; i++) {
+        vn_media_key *k = &vnMediaRing[i];
+        if (k->log == log && k->kind == kind && k->chat == chat) {
+            pthread_mutex_unlock(&vnMediaLock);
+            return;
+        }
+    }
+    vn_media_key *slot = &vnMediaRing[vnMediaNext];
+    slot->chat = chat;
+    slot->log = log;
+    slot->kind = kind;
+    vnMediaNext = (vnMediaNext + 1) % VN_MEDIA_RING;
+    if (vnMediaCount < VN_MEDIA_RING) vnMediaCount++;
+    pthread_mutex_unlock(&vnMediaLock);
+    int n = __atomic_fetch_add(&vnMediaCaptured, 1, __ATOMIC_RELAXED);
+    if (n < 6) NSLog(@"[Vanish][SQL] deleted media registered (kind %d, chat %lld, log %lld)", kind, chat, log);
+}
+
+static BOOL vn_media_contains(long long chat, long long log, int kind) {
+    if (log <= 0) return NO;
+    BOOL found = NO;
+    pthread_mutex_lock(&vnMediaLock);
+    for (int i = 0; i < vnMediaCount; i++) {
+        vn_media_key *k = &vnMediaRing[i];
+        if (k->log != log || k->kind != kind) continue;
+        if (k->chat == chat || k->chat == 0 || chat == 0) { found = YES; break; }
+    }
+    pthread_mutex_unlock(&vnMediaLock);
+    return found;
+}
+
+// 같은 stmt 의 컬럼 이름(대소문자 무시)으로 컬럼 인덱스 찾기
+static int vn_find_column_ci(vn_lane *L, sqlite3_stmt *stmt, const char *want) {
+    if (!L || !stmt || !L->column_count || !L->column_name || !want) return -1;
+    int n = L->column_count(stmt);
+    for (int k = 0; k < n && k < 256; k++) {
+        const char *nm = L->column_name(stmt, k);
+        if (!nm) continue;
+        size_t i = 0;
+        while (nm[i] && want[i] && vn_lc((unsigned char)nm[i]) == (unsigned char)want[i]) i++;
+        if (nm[i] == 0 && want[i] == 0) return k;
+    }
+    return -1;
+}
+
+// 원본 type 값이 삭제 비트(0x4000)를 가진 '텍스트가 아닌' 메시지 행이면 (chatId, serverLogId) 를
+// 레지스트리에 기록한다. (텍스트 삭제 행은 기존 v4/v5 복호화·접두사 경로가 담당)
+static void vn_capture_deleted_media(vn_lane *L, sqlite3_stmt *stmt, const char *sql, long long base) {
+    if (!L || !stmt || !sql || base <= 0) return;
+    if (base == 1) return;                    // 순수 텍스트
+    if (!vn_sql_is_message_read(sql)) return;
+    int li = vn_find_column_ci(L, stmt, "serverlogid");
+    if (li < 0) li = vn_find_column_ci(L, stmt, "server_log_id");
+    if (li < 0) return;
+    int ci = vn_find_column_ci(L, stmt, "chatid");
+    if (ci < 0) ci = vn_find_column_ci(L, stmt, "chat_id");
+    long long log = L->column_int64(stmt, li);
+    long long chat = (ci >= 0) ? L->column_int64(stmt, ci) : 0;
+    int kind = vn_has_ci(sql, strlen(sql), "openchatmessage") ? 1 : 0;
+    vn_media_add(chat, log, kind);
+}
+
 static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value) {
     if (!L->bind_int64) return 0;
     if (value == 0x4000 && vnProjectionEnabled && stmt) {
@@ -973,6 +821,8 @@ static long long vn_column_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
     if (!cn || strcmp(cn, "type") != 0) return v;
     const char *sql = vn_stmt_sql(L, stmt);
     if (!sql || !vn_sql_is_message_read(sql)) return v;
+    // (v6) 삭제된 사진·동영상 행이면 (chatId, serverLogId) 를 기억해 둔다(미디어 배지용).
+    if (vnBadgeEnabled) vn_capture_deleted_media(L, stmt, sql, base);
     int k = __atomic_fetch_add(&vnColumnMasked, 1, __ATOMIC_RELAXED);
     if (k < 6) NSLog(@"[Vanish][SQL] type %lld -> %lld (col %d)", v, base, iCol);
     return base;
@@ -1477,6 +1327,171 @@ static void VNInstallSQLHooks(void) {
     }
 }
 
+#pragma mark - 2-c) 미디어(사진·동영상) 말풍선 [삭제됨] 배지 (v6)
+
+// 26.11.0 바이너리 실측 근거:
+//   · UserMessageCellView.message  : ivar offset 224 (8B, ChatMessage*) — MediaMessageCellView 가 상속
+//       체인: Photo/Movie/Collage/AudioMessageCellView > MediaMessageCellView > UserMessageCellView > UIView
+//   · ChatMessage.record           : ivar offset 40, 16B — 첫 8바이트가 레코드 객체 포인터
+//       (디스어셈블리 실측: getter 0x104ba4f8c 가 [self+40] 에서 ldp x0,x19 로 16B 를 읽고
+//        x0 을 swift_unknownObjectRetain 후 (x0,x1) 로 반환. .cxx_destruct 0x104baf194 는
+//        [x19+40] 을 swift_unknownObjectRelease. 따라서 offset 40 의 첫 워드가 객체 포인터)
+//   · MessageRecord / OpenChatMessageRecord : chatID offset 40, serverLogID offset 72
+//       (Optional<Int64> — 값은 각 ivar offset 의 첫 8바이트, 나머지는 태그)
+//   · SQL 쪽에서 삭제 비트(0x4000) + 비텍스트 행의 (chatId, serverLogId) 를 이미 기록했으므로
+//     셀에서는 ChatMessage → record → (chatID, serverLogID) 로 vn_media_contains 만 확인한다.
+//   · 오프셋은 하드코딩하지 않고 런타임 class_getInstanceVariable / ivar_getOffset 으로 읽는다.
+#define VN_MEDIA_BADGE_TAG 919191
+
+static char kVNMediaBadgeKey;
+static int vnMediaBadgeShown = 0;
+
+static Ivar VNClassIvar(Class cls, const char *name) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        Ivar iv = class_getInstanceVariable(c, name);
+        if (iv) return iv;
+    }
+    return NULL;
+}
+
+static id VNIvarObject(id obj, const char *name) {
+    if (!obj) return nil;
+    Ivar iv = VNClassIvar(object_getClass(obj), name);
+    if (!iv) return nil;
+    void *slot = (char *)(__bridge void *)obj + ivar_getOffset(iv);
+    void *v = *(void **)slot;
+    return (__bridge id)v;
+}
+
+// 셀 안의 미디어 말풍선 뷰(MediaMessageCellView) 를 너비 우선으로 찾는다.
+static UIView *VNFindMediaCellView(UIView *root) {
+    Class mediaCls = NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView");
+    if (!mediaCls || !root) return nil;
+    UIView *queue[192];
+    int tail = 0;
+    queue[tail++] = root;
+    for (int head = 0; head < tail && head < 192; head++) {
+        UIView *v = queue[head];
+        if ([v isKindOfClass:mediaCls]) return v;
+        NSArray<UIView *> *subs = v.subviews;
+        NSUInteger n = subs.count;
+        if (n > 32) n = 32;
+        for (NSUInteger i = 0; i < n && tail < 192; i++) queue[tail++] = subs[i];
+    }
+    return nil;
+}
+
+// MediaMessageCellView → message(ChatMessage) → record(MessageRecord/OpenChatMessageRecord) →
+// (chatID, serverLogID). 포인터·클래스·이름 가드를 모두 통과할 때만 YES.
+static BOOL VNMediaCellRecord(UIView *cellView, long long *outChat, long long *outLog, int *outKind) {
+    if (!cellView || !outChat || !outLog || !outKind) return NO;
+    Ivar msgIv = VNClassIvar(object_getClass(cellView), "message");
+    if (!msgIv) return NO;
+    void *msgPtr = *(void **)((char *)(__bridge void *)cellView + ivar_getOffset(msgIv));
+    if (!msgPtr) return NO;
+    uintptr_t mp = (uintptr_t)msgPtr;
+    if ((mp & 7) != 0 || mp < 0x100000000ULL) return NO;
+    Class msgCls = object_getClass((__bridge id)msgPtr);
+    const char *msgName = msgCls ? class_getName(msgCls) : NULL;
+    if (!msgName || !strstr(msgName, "ChatMessage")) return NO;
+    Ivar recIv = VNClassIvar(msgCls, "record");
+    if (!recIv) return NO;
+    void *recPtr = *(void **)((char *)(__bridge void *)msgPtr + ivar_getOffset(recIv));
+    if (!recPtr) return NO;
+    uintptr_t rp = (uintptr_t)recPtr;
+    if ((rp & 7) != 0 || rp < 0x100000000ULL || rp > 0x00007FFFFFFFF000ULL) return NO;
+    Class recCls = object_getClass((__bridge id)recPtr);
+    const char *recName = recCls ? class_getName(recCls) : NULL;
+    if (!recName || !strstr(recName, "MessageRecord")) return NO;
+    Ivar logIv = VNClassIvar(recCls, "serverLogID");
+    if (!logIv) return NO;
+    Ivar chatIv = VNClassIvar(recCls, "chatID");
+    long long log = *(long long *)((char *)(__bridge void *)recPtr + ivar_getOffset(logIv));
+    long long chat = chatIv ? *(long long *)((char *)(__bridge void *)recPtr + ivar_getOffset(chatIv)) : 0;
+    if (log <= 0) return NO;
+    *outLog = log;
+    *outChat = chat > 0 ? chat : 0;
+    *outKind = (strstr(recName, "OpenChatMessageRecord") != NULL) ? 1 : 0;
+    return YES;
+}
+
+// 배지 기준 뷰: mediaContentBubbleView → mediaContentView → 말풍선 뷰 자체 순.
+static UIView *VNMediaBadgeAnchor(UIView *mv) {
+    NSArray<NSString *> *names = @[@"mediaContentBubbleView", @"mediaContentView"];
+    for (NSString *nm in names) {
+        id o = VNIvarObject(mv, nm.UTF8String);
+        if ([o isKindOfClass:[UIView class]]) {
+            UIView *v = (UIView *)o;
+            if (!CGRectIsEmpty(v.bounds) && [v isDescendantOfView:mv]) return v;
+        }
+    }
+    return mv;
+}
+
+static void VNMediaBadgeUpdate(UITableViewCell *cell) {
+    UIView *mv = VNFindMediaCellView((UIView *)cell);
+    if (!mv) return;
+    long long chat = 0, log = 0;
+    int kind = 0;
+    BOOL hit = VNMediaCellRecord(mv, &chat, &log, &kind) && vn_media_contains(chat, log, kind);
+    UILabel *badge = objc_getAssociatedObject(mv, &kVNMediaBadgeKey);
+    if (!hit) {
+        if (badge) badge.hidden = YES;     // 셀 재사용: 다른 메시지에 잘못 뜨지 않도록 즉시 숨김
+        return;
+    }
+    if (!badge) {
+        badge = [[UILabel alloc] initWithFrame:CGRectZero];
+        badge.text = @"[삭제됨]";
+        badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+        badge.textColor = [UIColor whiteColor];
+        badge.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.layer.cornerRadius = 4.0;
+        badge.layer.masksToBounds = YES;
+        badge.userInteractionEnabled = NO;
+        badge.tag = VN_MEDIA_BADGE_TAG;
+        badge.isAccessibilityElement = YES;
+        badge.accessibilityLabel = @"삭제된 메시지";
+        objc_setAssociatedObject(mv, &kVNMediaBadgeKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (badge.superview != mv) [mv addSubview:badge];
+    [mv bringSubviewToFront:badge];
+    UIView *anchor = VNMediaBadgeAnchor(mv);
+    CGRect r = (anchor == mv) ? mv.bounds : [anchor convertRect:anchor.bounds toView:mv];
+    if (CGRectIsEmpty(r)) r = mv.bounds;
+    CGSize sz = [badge sizeThatFits:CGSizeMake(120.0, 24.0)];
+    CGFloat w = ceil(sz.width) + 10.0;
+    CGFloat h = ceil(sz.height) + 2.0;
+    CGFloat x = CGRectGetMaxX(r) - w - 6.0;
+    CGFloat y = CGRectGetMinY(r) + 6.0;
+    if (x < 2.0) x = 2.0;
+    if (y < 2.0) y = 2.0;
+    badge.frame = CGRectMake(x, y, w, h);
+    badge.hidden = NO;
+    badge.alpha = 0.85;
+    int n = __atomic_fetch_add(&vnMediaBadgeShown, 1, __ATOMIC_RELAXED);
+    if (n < 6) NSLog(@"[Vanish][badge] media badge shown (kind %d, chat %lld, log %lld)", kind, chat, log);
+}
+
+static void VNChatWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell,
+                                  NSIndexPath *indexPath) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, tableView, cell, indexPath);
+    if (!vnProjectionEnabled || !vnBadgeEnabled) return;
+    if (!cell || ![cell isKindOfClass:[UITableViewCell class]]) return;
+    VNMediaBadgeUpdate(cell);
+}
+
+static void VNHookMediaBadge(void) {
+    Class cls = NSClassFromString(@"_TtC9KakaoTalk27ChattingTableViewController");
+    if (!cls) { NSLog(@"[Vanish] media badge hook — class missing"); return; }
+    SEL sel = NSSelectorFromString(@"tableView:willDisplayCell:forRowAtIndexPath:");
+    if (!class_getInstanceMethod(cls, sel)) { NSLog(@"[Vanish] media badge hook — selector missing"); return; }
+    VNHookMethod(cls, sel, (IMP)VNChatWillDisplayCell);
+    NSLog(@"[Vanish] media badge hook — ok (media view %@)",
+          NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView") ? @"ok" : @"missing");
+}
+
 #pragma mark - 3) 설정 화면
 
 @interface VNSettingsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -1597,7 +1612,7 @@ static void VNInstallSQLHooks(void) {
     } else {
         cell.textLabel.text = (indexPath.row == 0) ? @"버전" : @"적용 중인 패치";
         cell.detailTextLabel.text = (indexPath.row == 0)
-            ? @"Vanish 0.6 (SQL 투영 + 타입필터 + 삭제표시 + 복호화 배지)"
+            ? @"Vanish 0.7 (SQL 투영 + 타입필터 + 삭제표시 + 복호화·미디어 배지)"
             : @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
         cell.textLabel.textColor = [UIColor labelColor];
     }
@@ -1773,25 +1788,19 @@ static void VanishInit(void) {
 
     // (v4) 스플래시 지연 완화: constructor 에서는 꼭 필요한 것만 동기로 건다.
     //   ① SQLite GOT 리바인딩(GRDB/본문 두 이미지만) — DB 열기 전에 필요해서 여기서 꼭 한다.
-    //   ② 광고 로더/콜백 무력화 + 광고 뷰·더보기 광고 컨테이너 접기 — NSClassFromString 훅만.
-    //      로그·배열 할당 없음.
+    //   ② 광고 로더/콜백 무력화 — NSClassFromString 훅만. 로그·배열 할당 없음.
     if (vnProjectionEnabled) { VNInstallSQLHooks(); }
     // (v5) 일반채팅 삭제 텍스트: 복호화 직후 배지를 붙이기 위해 KAODatabaseCrypto 클래스 메서드 훅.
     VNHookCryptoDecrypt();
     int adHooks = 0;
     if (ads) {
         adHooks = VNHideAds();
-        VNHookAdViewClasses();
     }
 
-    // 무거운 훅(비즈보드 셀 여러 클래스 · 흔들기 window/application 훅)과 요약 로그는
+    // 무거운 훅(흔들기 window/application 훅 · 미디어 배지 willDisplayCell 훅)과 요약 로그는
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
-    // 첫 레이아웃 전에 실행되므로 셀/컨테이너 훅은 제때 걸린다.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (ads) {
-            VNCollapseAdViews();
-            VNCollapseChatTabSpaces();
-        }
+        VNHookMediaBadge();
         VNInstallShakeHooks();
         NSLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
