@@ -1,11 +1,11 @@
 //
-//  LineVanish.m — LINE 26.20.0용 "보내기 취소(unsend)" 진단 + 차단 가드 (LineVanish v1)
+//  LineVanish.m — LINE 26.20.0용 "보내기 취소(unsend)" 진단 + 차단 가드 + [취소됨] 표시 (LineVanish v2)
 //
 //  · 라인 패치 전용 dylib. MultiLineFix.m(키체인·URL 스킴)과는 별개 파일이며 서로 건드리지 않는다.
 //  · LINE 계열 번들(jp.naver.line*)에서만 동작한다.
 //  · v1은 "진단 우선 + 가드 스위치(기본 ON)" 이다.
 //      - 인메모리 링 버퍼 200줄(타임스탬프 없음). NSLog 폭주 없음(설치 1회만 NSLog).
-//      - 기기 흔들기(UIEventSubtypeMotionShake) → "LineVanish v1" 메뉴:
+//      - 기기 흔들기(UIEventSubtypeMotionShake) → "LineVanish v2" 메뉴:
 //            [진단 로그 복사] (UIPasteboard), [보내기 취소 차단 가드 켜기/끄기], [닫기]
 //      - NSUserDefaults 키: linevanish.unsend.guard (없으면 YES = ON)
 //
@@ -32,6 +32,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 // CoreData 심볼은 "-framework CoreData" 없이도 링크되도록 전부 런타임(NSClassFromString/문자열)으로 접근한다.
 
@@ -41,12 +42,18 @@
 #include <sys/time.h>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 
 #pragma mark - 상수
 
 static NSString *const kLVGuardKey = @"linevanish.unsend.guard";
-static NSString *const kLVVersion  = @"LineVanish v1";
+static NSString *const kLVVersion  = @"LineVanish v2";
+static NSString *const kLVUnsentStoreKey = @"linevanish.unsent.ids.v1";
+static NSString *const kLVUnsentPrefix   = @"[취소됨] ";
 #define LV_DIAG_MAX 200
+#define LV_UNSENT_MAX 2000
+#define LV_BADGE_TAG 2620001
+#define LV_WILLDEL_NOTIF @"chatUtilWillDeleteMessagesNotification"
 
 // CoreData 알림 이름/ userInfo 키 (CoreData.framework 상수와 같은 문자열 값)
 #define LV_CD_CHANGE_NOTIF  @"NSManagedObjectContextObjectsDidChangeNotification"
@@ -180,6 +187,191 @@ static void LVSetGuard(BOOL on) {
     } @catch (NSException *e) {}
 }
 
+#pragma mark - 취소된 메시지 영구 저장 (linevanish.unsent.ids.v1, 최대 2000건)
+
+static pthread_mutex_t gLvUnsentLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray<NSDictionary *> *gLvUnsentEntries = nil;
+static NSMutableSet<NSString *> *gLvUnsentIdSet = nil;
+static NSMutableSet<NSString *> *gLvUnsentTsSet = nil;
+static BOOL gLvUnsentLoaded = NO;
+
+static NSString *LVStrOf(id v) {
+    if (!v) return @"";
+    @try {
+        if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+        return [v description] ?: @"";
+    } @catch (NSException *e) { return @""; }
+}
+
+static void LVUnsentRebuildSetsLocked(void) {
+    if (!gLvUnsentIdSet) gLvUnsentIdSet = [NSMutableSet set];
+    if (!gLvUnsentTsSet) gLvUnsentTsSet = [NSMutableSet set];
+    [gLvUnsentIdSet removeAllObjects];
+    [gLvUnsentTsSet removeAllObjects];
+    for (NSDictionary *d in gLvUnsentEntries) {
+        NSString *i = LVStrOf(d[@"id"]);
+        NSString *t = LVStrOf(d[@"ts"]);
+        if (i.length > 0) [gLvUnsentIdSet addObject:i];
+        if (t.length > 0 && ![t isEqualToString:@"0"]) [gLvUnsentTsSet addObject:t];
+    }
+}
+
+// 잠금 상태에서 호출
+static void LVUnsentPersistLocked(void) {
+    @try {
+        NSArray *copy = [gLvUnsentEntries copy];
+        [[NSUserDefaults standardUserDefaults] setObject:copy forKey:kLVUnsentStoreKey];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+    } @catch (NSException *e) {}
+}
+
+static void LVUnsentLoadIfNeeded(void) {
+    pthread_mutex_lock(&gLvUnsentLock);
+    if (!gLvUnsentLoaded) {
+        gLvUnsentLoaded = YES;
+        if (!gLvUnsentEntries) gLvUnsentEntries = [NSMutableArray array];
+        @try {
+            id raw = [[NSUserDefaults standardUserDefaults] objectForKey:kLVUnsentStoreKey];
+            if ([raw isKindOfClass:[NSArray class]]) {
+                for (id e in (NSArray *)raw) {
+                    if ([e isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *d = (NSDictionary *)e;
+                        if (d[@"id"] || d[@"ts"]) [gLvUnsentEntries addObject:d];
+                    }
+                }
+            }
+        } @catch (NSException *e) {}
+        if (gLvUnsentEntries.count > LV_UNSENT_MAX) {
+            [gLvUnsentEntries removeObjectsInRange:NSMakeRange(0, gLvUnsentEntries.count - LV_UNSENT_MAX)];
+        }
+        LVUnsentRebuildSetsLocked();
+    }
+    pthread_mutex_unlock(&gLvUnsentLock);
+}
+
+static NSUInteger LVUnsentCount(void) {
+    LVUnsentLoadIfNeeded();
+    pthread_mutex_lock(&gLvUnsentLock);
+    NSUInteger n = gLvUnsentEntries ? gLvUnsentEntries.count : 0;
+    pthread_mutex_unlock(&gLvUnsentLock);
+    return n;
+}
+
+// id(없으면 ts 값) 를 영구 저장한다. 반환 YES = 새로 추가.
+static BOOL LVUnsentRecord(NSString *idStr, long long ts, NSString *midStr) {
+    LVUnsentLoadIfNeeded();
+    if (idStr.length == 0 && ts <= 0) return NO;
+    NSString *tsStr = (ts > 0) ? [NSString stringWithFormat:@"%lld", ts] : @"";
+    idStr = idStr ?: @"";
+    midStr = midStr ?: @"";
+    BOOL added = NO;
+    pthread_mutex_lock(&gLvUnsentLock);
+    BOOL exists = NO;
+    if (idStr.length > 0 && [gLvUnsentIdSet containsObject:idStr]) exists = YES;
+    if (!exists && tsStr.length > 0 && [gLvUnsentTsSet containsObject:tsStr]) exists = YES;
+    if (!exists) {
+        NSDictionary *d = @{@"id": idStr, @"ts": tsStr, @"mid": midStr};
+        [gLvUnsentEntries addObject:d];
+        if (idStr.length > 0) [gLvUnsentIdSet addObject:idStr];
+        if (tsStr.length > 0) [gLvUnsentTsSet addObject:tsStr];
+        if (gLvUnsentEntries.count > LV_UNSENT_MAX) {
+            NSUInteger cut = gLvUnsentEntries.count - LV_UNSENT_MAX;
+            [gLvUnsentEntries removeObjectsInRange:NSMakeRange(0, cut)];
+            LVUnsentRebuildSetsLocked();
+        }
+        LVUnsentPersistLocked();
+        added = YES;
+    }
+    pthread_mutex_unlock(&gLvUnsentLock);
+    return added;
+}
+
+static BOOL LVUnsentHasId(NSString *idStr) {
+    if (idStr.length == 0) return NO;
+    LVUnsentLoadIfNeeded();
+    pthread_mutex_lock(&gLvUnsentLock);
+    BOOL hit = [gLvUnsentIdSet containsObject:idStr];
+    pthread_mutex_unlock(&gLvUnsentLock);
+    return hit;
+}
+
+static BOOL LVUnsentHasTs(long long ts) {
+    if (ts <= 0) return NO;
+    LVUnsentLoadIfNeeded();
+    NSString *tsStr = [NSString stringWithFormat:@"%lld", ts];
+    pthread_mutex_lock(&gLvUnsentLock);
+    BOOL hit = [gLvUnsentTsSet containsObject:tsStr];
+    pthread_mutex_unlock(&gLvUnsentLock);
+    return hit;
+}
+
+static BOOL LVUnsentHasMessage(id msg) {
+    if (!msg) return NO;
+    NSString *idStr = LVStrOf(LVVal(msg, @"id"));
+    if (LVUnsentHasId(idStr)) return YES;
+    id tsv = LVVal(msg, @"timestamp");
+    long long ts = [tsv respondsToSelector:@selector(longLongValue)] ? [tsv longLongValue] : 0;
+    return LVUnsentHasTs(ts);
+}
+
+static void LVRefreshVisibleChatCells(void);
+static id LVMsgChatObject(id obj);
+
+// GUARD-SKIP 한 ManagedMessage 를 저장하고 text 앞에 "[취소됨] " 를 붙인다.
+static void LVMarkMessageUnsent(id msg) {
+    if (!msg) return;
+    NSString *idStr = @"", *midStr = @"", *textBefore = @"";
+    long long ts = 0;
+    @try {
+        idStr = LVStrOf(LVVal(msg, @"id"));
+        id tsv = LVVal(msg, @"timestamp");
+        if ([tsv respondsToSelector:@selector(longLongValue)]) ts = [tsv longLongValue];
+        id chat = LVMsgChatObject(msg);
+        if (chat) midStr = LVStrOf(LVVal(chat, @"mid"));
+        id tv = LVVal(msg, @"text");
+        if ([tv isKindOfClass:[NSString class]]) textBefore = (NSString *)tv;
+    } @catch (NSException *e) {}
+    BOOL added = LVUnsentRecord(idStr, ts, midStr);
+    BOOL prefixed = NO;
+    @try {
+        if (![textBefore hasPrefix:kLVUnsentPrefix]) {
+            NSString *newText = [kLVUnsentPrefix stringByAppendingString:textBefore ?: @""];
+            [msg setValue:newText forKey:@"text"];
+            prefixed = YES;
+        }
+    } @catch (NSException *e) {}
+    LVLogFormat(@"[LV][D] UNSENT-RECORD added=%d id=%@ ts=%lld mid=%@ prefix=%d textBefore=\"%@\" total=%lu",
+                added ? 1 : 0, LVTrunc(idStr, 40), ts, LVTrunc(midStr, 40), prefixed ? 1 : 0,
+                LVTrunc(textBefore, 60), (unsigned long)LVUnsentCount());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LVRefreshVisibleChatCells();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LVRefreshVisibleChatCells();
+    });
+}
+
+#pragma mark - 일반 '삭제' vs '보내기 취소' 구분
+
+static NSTimeInterval gLvLocalDeleteUntil = 0;   // '삭제' 탭 후 5초간은 로컬 삭제로 간주
+static NSTimeInterval gLvUnsendTapAt = 0;
+
+static BOOL LVIsLocalDeleteTitle(NSString *t) {
+    if (![t isKindOfClass:[NSString class]]) return NO;
+    NSString *s = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 0) return NO;
+    if ([s isEqualToString:@"삭제"]) return YES;
+    if ([s rangeOfString:@"삭제"].location != NSNotFound &&
+        [s rangeOfString:@"모두"].location == NSNotFound &&
+        [s rangeOfString:@"보내기"].location == NSNotFound &&
+        [s rangeOfString:@"취소"].location == NSNotFound) return YES;
+    return NO;
+}
+
+static BOOL LVInLocalDeleteWindow(void) {
+    return (gLvLocalDeleteUntil > 0 && LVNow() < gLvLocalDeleteUntil);
+}
+
 #pragma mark - CoreData 객체 판별/요약
 
 static Class LVManagedMessageClass(void) {
@@ -240,13 +432,19 @@ static NSString *LVOIDShort(id obj) {
 static id LVVal(id obj, NSString *key) {
     if (!obj || key.length == 0) return nil;
     @try {
+        // v2: 값이 fault 상태여도 실제 값을 읽도록 valueForKey: 를 먼저 쓴다.
+        // (v1 은 primitiveValueForKey: 를 먼저 써서 fault 인 ManagedMessage 의 text 가 nil 로 찍혔다)
+        id v = [obj valueForKey:key];
+        if (v) return v;
+    } @catch (NSException *e) {}
+    @try {
         SEL pv = NSSelectorFromString(@"primitiveValueForKey:");
         if ([obj respondsToSelector:pv]) {
             IMP imp = [obj methodForSelector:pv];
             if (imp) return ((id (*)(id, SEL, NSString *))imp)(obj, pv, key);
         }
-        return [obj valueForKey:key];
-    } @catch (NSException *e) { return nil; }
+    } @catch (NSException *e) {}
+    return nil;
 }
 
 static NSString *LVChatSummary(id obj) {
@@ -285,6 +483,8 @@ static NSString *LVMsgSummary(id obj) {
         if (idv) [s appendFormat:@" id=%@", LVTrunc(idv, 40)];
         id mt = LVVal(obj, @"messageType");
         if (mt) [s appendFormat:@" type=%@", LVTrunc(mt, 12)];
+        id ct = LVVal(obj, @"contentType");
+        if (ct) [s appendFormat:@" ctype=%@", LVTrunc(ct, 12)];
         id ss = LVVal(obj, @"sendStatus");
         if (ss) [s appendFormat:@" send=%@", LVTrunc(ss, 12)];
         id txt = LVVal(obj, @"text");
@@ -413,6 +613,14 @@ static BOOL gLvUIMotion = NO;
 static BOOL gLvUIAlertAction = NO;
 static BOOL gLvUIAddAction = NO;
 static BOOL gLvUIPresent = NO;
+static BOOL gLvNCHook = NO;
+static BOOL gLvCellHook = NO;
+
+static void (*gLvOrigPostNameObjInfo)(id, SEL, NSString *, id, NSDictionary *) = NULL;
+static void (*gLvOrigPostNameObj)(id, SEL, NSString *, id) = NULL;
+static void (*gLvOrigPostNotification)(id, SEL, NSNotification *) = NULL;
+static void (*gLvOrigCellLayoutSubviews)(id, SEL) = NULL;
+static void (*gLvOrigCellPrepareForReuse)(id, SEL) = NULL;
 
 static int gLvSkipCount = 0;
 static __thread int tLvChatDeleteDepth = 0;
@@ -480,15 +688,19 @@ static void LVHookDeleteObject(id self, SEL _cmd, id obj) {
     BOOL skip = NO;
     @try {
         if (LVIsManagedMessage(obj)) {
-            LVLogFormat(@"[LV][D] HOOK-DELOBJ %@", LVMsgSummary(obj));
+            LVLogFormat(@"[LV][D] HOOK-DELOBJ %@ main=%d", LVMsgSummary(obj), [NSThread isMainThread] ? 1 : 0);
             if (LVGuardOn()) {
-                if (LVShouldBypassGuardForMessage(obj)) {
+                if (LVInLocalDeleteWindow()) {
+                    // '삭제' 탭 직후: 내 화면에서만 지우는 로컬 삭제 → 정상 삭제 통과
+                    LVLogFormat(@"[LV][D] LOCALDEL-PASS deleteObject oid=%@", LVOIDShort(obj));
+                } else if (LVShouldBypassGuardForMessage(obj)) {
                     LVLogFormat(@"[LV][D] GUARD-BYPASS deleteObject oid=%@", LVOIDShort(obj));
                 } else {
                     skip = YES;
                     __atomic_fetch_add(&gLvSkipCount, 1, __ATOMIC_RELAXED);
                     LVLogFormat(@"[LV][D] GUARD-SKIP deleteObject oid=%@ text=\"%@\"",
                                 LVOIDShort(obj), LVTrunc(LVVal(obj, @"text"), 80));
+                    LVMarkMessageUnsent(obj);
                 }
             }
         } else if (LVIsManagedChat(obj)) {
@@ -528,6 +740,9 @@ static void LVHookDeleteObjects(id self, SEL _cmd, NSArray *objects) {
         if (shown < msgCount)
             LVLogFormat(@"[LV][D] HOOK-DELOBJS count=%lu (shown %lu)", (unsigned long)msgCount, (unsigned long)shown);
         if (LVGuardOn()) {
+            if (LVInLocalDeleteWindow()) {
+                LVLogFormat(@"[LV][D] LOCALDEL-PASS deleteObjects count=%lu", (unsigned long)msgCount);
+            } else {
             BOOL bulk = (msgCount >= 5) || (tLvChatDeleteDepth > 0) ||
                         (LVNow() < gLvChatDeleteBypassUntil) || (LVNow() < gLvBulkBypassUntil);
             if (bulk) {
@@ -541,6 +756,7 @@ static void LVHookDeleteObjects(id self, SEL _cmd, NSArray *objects) {
                             [kept addObject:o];
                         } else {
                             skipped++;
+                            LVMarkMessageUnsent(o);
                         }
                     } else {
                         [kept addObject:o];
@@ -553,6 +769,7 @@ static void LVHookDeleteObjects(id self, SEL _cmd, NSArray *objects) {
                     if (kept.count == 0) return;
                     pass = kept;
                 }
+            }
             }
         }
     } @catch (NSException *e) { pass = objects; }
@@ -820,7 +1037,13 @@ static void *LVHookAlertActionWithTitle(id self, SEL _cmd, NSString *title, NSIn
                     if (!own) {
                         static int tapLogs = 0;
                         if (__atomic_fetch_add(&tapLogs, 1, __ATOMIC_RELAXED) < 100) {
-                            LVLogFormat(@"[LV][D] ALERT-TAP title=\"%@\" style=%ld", LVTrunc(t, 60), (long)style);
+                            LVLogFormat(@"[LV][D] ALERT-TAP title=\"%@\" style=%ld main=%d", LVTrunc(t, 60), (long)style, [NSThread isMainThread] ? 1 : 0);
+                        }
+                        if (LVIsLocalDeleteTitle(t)) {
+                            gLvLocalDeleteUntil = LVNow() + 5.0;
+                            LVLogFormat(@"[LV][D] LOCALDEL-WINDOW 5s by tap \"%@\"", LVTrunc(t, 40));
+                        } else if ([t rangeOfString:@"보내기 취소"].location != NSNotFound) {
+                            gLvUnsendTapAt = LVNow();
                         }
                     }
                 } @catch (NSException *e) {}
@@ -832,14 +1055,328 @@ static void *LVHookAlertActionWithTitle(id self, SEL _cmd, NSString *title, NSIn
     return fn(self, _cmd, title, style, handlerRaw);
 }
 
+#pragma mark - 4-b) NSNotificationCenter 글삭제 알림 차단 (가드 ON)
+
+// deleteMessages 루틴은 deleteObject: 호출 전에 chatUtilWillDeleteMessagesNotification(objectIDs)을
+// 포스트한다. 채팅 화면(ChatViewController 등)은 이 알림을 받고 DB 와 무관하게 셀을 즉시 제거하므로,
+// v2에서는 가드 ON 이고 로컬 '삭제' 윈도우가 아닐 때 이 알림을 포스트 단계에서 막는다.
+static __thread int tLvNCDepth = 0;
+
+static BOOL LVShouldSuppressDeleteNotification(NSString *name, NSDictionary *userInfo) {
+    if (![name isKindOfClass:[NSString class]]) return NO;
+    if (![name isEqualToString:LV_WILLDEL_NOTIF]) return NO;
+    if (!LVGuardOn()) return NO;
+    if (LVInLocalDeleteWindow()) return NO;
+    if (LVNow() < gLvChatDeleteBypassUntil) return NO;
+    return YES;
+}
+
+static void LVLogSuppressedNotif(NSString *name, NSDictionary *ui) {
+    static int supLogs = 0;
+    if (__atomic_fetch_add(&supLogs, 1, __ATOMIC_RELAXED) < 80) {
+        LVLogFormat(@"[LV][D] NOTIF-SUPPRESS name=%@ info=%@", LVTrunc(name, 60), LVUserInfoSummary(ui));
+    }
+}
+
+static void LVHookPostNameObjInfo(id self, SEL _cmd, NSString *name, id object, NSDictionary *userInfo) {
+    if (tLvNCDepth == 0 && LVShouldSuppressDeleteNotification(name, userInfo)) {
+        tLvNCDepth++;
+        LVLogSuppressedNotif(name, userInfo);
+        tLvNCDepth--;
+        return;
+    }
+    if (gLvOrigPostNameObjInfo) gLvOrigPostNameObjInfo(self, _cmd, name, object, userInfo);
+}
+
+static void LVHookPostNameObj(id self, SEL _cmd, NSString *name, id object) {
+    if (tLvNCDepth == 0 && LVShouldSuppressDeleteNotification(name, nil)) {
+        tLvNCDepth++;
+        LVLogSuppressedNotif(name, nil);
+        tLvNCDepth--;
+        return;
+    }
+    if (gLvOrigPostNameObj) gLvOrigPostNameObj(self, _cmd, name, object);
+}
+
+static void LVHookPostNotification(id self, SEL _cmd, NSNotification *note) {
+    NSString *name = nil;
+    NSDictionary *ui = nil;
+    @try {
+        if ([note isKindOfClass:[NSNotification class]]) { name = note.name; ui = note.userInfo; }
+    } @catch (NSException *e) {}
+    if (tLvNCDepth == 0 && LVShouldSuppressDeleteNotification(name, ui)) {
+        tLvNCDepth++;
+        LVLogSuppressedNotif(name, ui);
+        tLvNCDepth--;
+        return;
+    }
+    if (gLvOrigPostNotification) gLvOrigPostNotification(self, _cmd, note);
+}
+
+#pragma mark - 4-c) [취소됨] 셀 배지 (ChatBaseMessageCell layoutSubviews 훅)
+
+static BOOL LVIsReadableAddr(const void *p) {
+    uintptr_t u = (uintptr_t)p;
+    if (u < 0x100000000ULL || (u & 7ULL) != 0) return NO;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uintptr_t keys[128];
+    static BOOL vals[128];
+    static int next = 0;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 128; i++) {
+        if (keys[i] == u) { BOOL r = vals[i]; pthread_mutex_unlock(&lock); return r; }
+    }
+    pthread_mutex_unlock(&lock);
+    mach_vm_address_t addr = (mach_vm_address_t)u;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &count, &obj);
+    BOOL ok = (kr == KERN_SUCCESS && (info.protection & VM_PROT_READ) != 0);
+    pthread_mutex_lock(&lock);
+    keys[next] = u; vals[next] = ok; next = (next + 1) & 127;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+static BOOL LVLooksLikeObjectPtr(const void *p) {
+    if (!LVIsReadableAddr(p)) return NO;
+    uintptr_t isa = 0;
+    memcpy(&isa, p, sizeof(isa));
+    if (!LVIsReadableAddr((const void *)isa)) return NO;
+    return YES;
+}
+
+static BOOL LVIvarOffset(id obj, const char *name, ptrdiff_t *outOff) {
+    if (!obj || !name) return NO;
+    @try {
+        Class c = object_getClass(obj);
+        if (!c) return NO;
+        Ivar iv = class_getInstanceVariable(c, name);
+        if (!iv) return NO;
+        if (outOff) *outOff = ivar_getOffset(iv);
+        return YES;
+    } @catch (NSException *e) { return NO; }
+}
+
+static id LVIvarObject(id obj, const char *name) {
+    ptrdiff_t off = 0;
+    if (!LVIvarOffset(obj, name, &off)) return nil;
+    void *p = NULL;
+    memcpy(&p, (const uint8_t *)(__bridge void *)obj + off, sizeof(void *));
+    if (!p || !LVLooksLikeObjectPtr(p)) return nil;
+    return (__bridge id)p;
+}
+
+static BOOL LVIvarRawPointer(id obj, const char *name, void **out) {
+    ptrdiff_t off = 0;
+    if (!LVIvarOffset(obj, name, &off)) return NO;
+    void *p = NULL;
+    memcpy(&p, (const uint8_t *)(__bridge void *)obj + off, sizeof(void *));
+    if (out) *out = p;
+    return YES;
+}
+
+static BOOL LVIvarInt64(id obj, const char *name, long long *out) {
+    ptrdiff_t off = 0;
+    if (!LVIvarOffset(obj, name, &off)) return NO;
+    long long v = 0;
+    memcpy(&v, (const uint8_t *)(__bridge void *)obj + off, sizeof(v));
+    if (out) *out = v;
+    return YES;
+}
+
+static UILabel *LVBadgeMake(UIView *container) {
+    UILabel *b = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 54.0, 18.0)];
+    b.text = @"[취소됨]";
+    b.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
+    b.textColor = [UIColor whiteColor];
+    b.backgroundColor = [UIColor colorWithRed:0.86 green:0.14 blue:0.14 alpha:0.92];
+    b.textAlignment = NSTextAlignmentCenter;
+    b.adjustsFontSizeToFitWidth = YES;
+    b.minimumScaleFactor = 0.7;
+    b.layer.cornerRadius = 5.0;
+    b.layer.masksToBounds = YES;
+    b.layer.zPosition = 9999.0;
+    b.userInteractionEnabled = NO;
+    b.tag = LV_BADGE_TAG;
+    b.isAccessibilityElement = YES;
+    b.accessibilityLabel = @"취소된 메시지";
+    b.translatesAutoresizingMaskIntoConstraints = YES;
+    b.hidden = YES;
+    [container addSubview:b];
+    return b;
+}
+
+static UIView *LVFindMessageStatusView(id cell, UIView *container) {
+    UIView *sv = LVIvarObject(cell, @"messageStatusView");
+    if ([sv isKindOfClass:[UIView class]] && sv.bounds.size.width > 1.0) return sv;
+    UIView *queue[128];
+    int tail = 0;
+    if (container) queue[tail++] = container;
+    for (int head = 0; head < tail && head < 128; head++) {
+        UIView *v = queue[head];
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if ([cn rangeOfString:@"MessageStatus"].location != NSNotFound && v.bounds.size.width > 1.0) return v;
+        NSArray<UIView *> *subs = v.subviews;
+        NSUInteger n = subs.count < 16 ? subs.count : 16;
+        for (NSUInteger i = 0; i < n && tail < 128; i++) queue[tail++] = subs[i];
+    }
+    return nil;
+}
+
+static void LVBadgePlace(UIView *cell, UIView *container, UILabel *badge) {
+    if (!container || !badge) return;
+    const CGFloat bw = 54.0, bh = 18.0;
+    CGFloat cw = container.bounds.size.width;
+    CGFloat ch = container.bounds.size.height;
+    CGFloat x = cw - bw - 8.0;
+    CGFloat y = 6.0;
+    UIView *sv = LVFindMessageStatusView(cell, container);
+    if (sv) {
+        CGRect sr = [sv convertRect:sv.bounds toView:container];
+        if (sr.size.width > 1.0 && sr.size.height > 1.0) {
+            y = sr.origin.y - bh - 2.0;
+            if (sr.origin.x > cw * 0.5) x = sr.origin.x + sr.size.width - bw;   // 보낸(오른쪽)
+            else x = sr.origin.x;                                                 // 받은(왼쪽)
+        }
+    }
+    if (x < 4.0) x = 4.0;
+    if (x + bw > cw - 4.0) x = cw - bw - 4.0;
+    if (x < 4.0) x = 4.0;
+    if (y < 2.0) y = 2.0;
+    if (y + bh > ch - 2.0) y = ch - bh - 2.0;
+    if (y < 2.0) y = 2.0;
+    badge.frame = CGRectMake(x, y, bw, bh);
+    badge.hidden = NO;
+    badge.alpha = 1.0;
+    badge.layer.zPosition = 9999.0;
+    [container bringSubviewToFront:badge];
+}
+
+static void LVBadgeUpdateOnCell(id cell) {
+    if (!cell) return;
+    UIView *view = (UIView *)cell;
+    UIView *container = view;
+    if ([cell respondsToSelector:@selector(contentView)]) container = [(UICollectionViewCell *)cell contentView];
+    if (!container) return;
+    NSString *cn = NSStringFromClass([cell class]) ?: @"";
+    if ([cn rangeOfString:@"MessageCell"].location == NSNotFound) return;
+
+    BOOL hit = NO;
+    NSString *idStr = nil;
+    long long ts = 0;
+    id msgObj = nil;
+    id vm = LVIvarObject(cell, @"messageViewModel");
+    if (vm) {
+        @try {
+            void *mp = NULL;
+            if (LVIvarRawPointer(vm, "message", &mp) && mp && LVLooksLikeObjectPtr(mp)) {
+                id cand = (__bridge id)mp;
+                Class mm = LVManagedMessageClass();
+                if (mm && [cand isKindOfClass:mm]) msgObj = cand;
+            }
+            if (msgObj) {
+                idStr = LVStrOf(LVVal(msgObj, @"id"));
+                id tsv = LVVal(msgObj, @"timestamp");
+                if ([tsv respondsToSelector:@selector(longLongValue)]) ts = [tsv longLongValue];
+                hit = LVUnsentHasMessage(msgObj);
+            }
+            if (!hit) {
+                long long vt = 0;
+                if (LVIvarInt64(vm, "timestamp", &vt) && vt > 100000000000LL) {
+                    if (ts <= 0) ts = vt;
+                    if (LVUnsentHasTs(vt)) hit = YES;
+                }
+            }
+            if (!hit) {
+                void *ip = NULL;
+                if (LVIvarRawPointer(vm, "messageIdentifier", &ip) && ip && LVLooksLikeObjectPtr(ip)) {
+                    id io = (__bridge id)ip;
+                    if ([io isKindOfClass:[NSString class]]) idStr = (NSString *)io;
+                    else if ([io isKindOfClass:[NSNumber class]]) idStr = [(NSNumber *)io stringValue];
+                    if (idStr.length > 0 && LVUnsentHasId(idStr)) hit = YES;
+                }
+            }
+        } @catch (NSException *e) {}
+    }
+    static int probeLogs = 0;
+    if (__atomic_load_n(&probeLogs, __ATOMIC_RELAXED) < 25) {
+        int k = __atomic_fetch_add(&probeLogs, 1, __ATOMIC_RELAXED);
+        if (k < 25) {
+            LVLogFormat(@"[LV][D] CELL-PROBE cls=%@ vm=%@ ts=%lld id=%@ hit=%d msg=%@",
+                        cn, vm ? (NSStringFromClass(object_getClass(vm)) ?: @"?") : @"nil",
+                        ts, LVTrunc(idStr ?: @"", 30), hit ? 1 : 0, msgObj ? @"yes" : @"no");
+        }
+    }
+
+    UILabel *badge = nil;
+    for (UIView *v in container.subviews) { if (v.tag == LV_BADGE_TAG) { badge = (UILabel *)v; break; } }
+    if (!hit) {
+        if (badge) badge.hidden = YES;
+        return;
+    }
+    if (!badge) badge = LVBadgeMake(container);
+    LVBadgePlace(view, container, badge);
+    static int shownLogs = 0;
+    if (__atomic_fetch_add(&shownLogs, 1, __ATOMIC_RELAXED) < 20) {
+        LVLogFormat(@"[LV][D] BADGE shown cls=%@ ts=%lld id=%@", cn, ts, LVTrunc(idStr ?: @"", 30));
+    }
+}
+
+static void LVHookCellLayoutSubviews(id self, SEL _cmd) {
+    if (gLvOrigCellLayoutSubviews) gLvOrigCellLayoutSubviews(self, _cmd);
+    @try { LVBadgeUpdateOnCell(self); } @catch (NSException *e) {}
+}
+
+static void LVHookCellPrepareForReuse(id self, SEL _cmd) {
+    if (gLvOrigCellPrepareForReuse) gLvOrigCellPrepareForReuse(self, _cmd);
+    @try {
+        UIView *view = (UIView *)self;
+        UIView *container = [self respondsToSelector:@selector(contentView)] ? [(UICollectionViewCell *)self contentView] : view;
+        for (UIView *v in container.subviews) { if (v.tag == LV_BADGE_TAG) { v.hidden = YES; break; } }
+    } @catch (NSException *e) {}
+}
+
+static void LVRefreshWalkView(UIView *v, int depth, int *visited) {
+    if (!v || depth > 14 || *visited > 6000) return;
+    (*visited)++;
+    NSString *cn = NSStringFromClass([v class]) ?: @"";
+    if ([cn rangeOfString:@"MessageCell"].location != NSNotFound) {
+        [v setNeedsLayout];
+        [v layoutIfNeeded];
+    }
+    NSArray<UIView *> *subs = v.subviews;
+    NSUInteger n = subs.count;
+    if (n > 24) n = 24;
+    for (NSUInteger i = 0; i < n; i++) LVRefreshWalkView(subs[i], depth + 1, visited);
+}
+
+static void LVRefreshVisibleChatCells(void) {
+    @try {
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{ LVRefreshVisibleChatCells(); });
+            return;
+        }
+        int visited = 0;
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            LVRefreshWalkView(w, 0, &visited);
+            if (visited > 6000) break;
+        }
+    } @catch (NSException *e) {}
+}
+
 #pragma mark - 흔들기 메뉴
 
 static NSString *LVHookSummary(void) {
-    return [NSString stringWithFormat:@"del=%@ dels=%@ batch=%@ pfd=%@ h6=%@ chat=%@ win=%@ motion=%@ alert=%@ add=%@ present=%@ skip=%d",
+    return [NSString stringWithFormat:@"del=%@ dels=%@ batch=%@ pfd=%@ h6=%@ chat=%@ win=%@ motion=%@ alert=%@ add=%@ present=%@ nc=%@ cell=%@ skip=%d",
             gLvH1DeleteObject ? @"OK" : @"-", gLvH1DeleteObjects ? @"OK" : @"-",
             gLvH2Batch ? @"OK" : @"-", gLvH3Prepare ? @"OK" : @"-", gLvH6Perform ? @"OK" : @"-",
             gLvH8Chat ? @"OK" : @"-", gLvUIWindow ? @"OK" : @"-", gLvUIMotion ? @"OK" : @"-",
             gLvUIAlertAction ? @"OK" : @"-", gLvUIAddAction ? @"OK" : @"-", gLvUIPresent ? @"OK" : @"-",
+            gLvNCHook ? @"OK" : @"-", gLvCellHook ? @"OK" : @"-",
             __atomic_load_n(&gLvSkipCount, __ATOMIC_RELAXED)];
 }
 
@@ -851,7 +1388,7 @@ static void LVShowCopiedAlert(void) {
     if (!top) return;
     gLvSuppressUILog++;
     @try {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"LineVanish v1"
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:kLVVersion
                                 message:[NSString stringWithFormat:@"복사 완료 (%lu줄)", (unsigned long)n]
                                 preferredStyle:UIAlertControllerStyleAlert];
         UIAlertAction *ok = [UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil];
@@ -869,7 +1406,7 @@ static void LVToggleGuardAndShow(void) {
     if (!top) return;
     gLvSuppressUILog++;
     @try {
-        UIAlertController *b = [UIAlertController alertControllerWithTitle:@"LineVanish v1"
+        UIAlertController *b = [UIAlertController alertControllerWithTitle:kLVVersion
                                 message:[NSString stringWithFormat:@"보내기 취소 차단 가드: %@\n(즉시 적용)", nv ? @"ON" : @"OFF"]
                                 preferredStyle:UIAlertControllerStyleAlert];
         UIAlertAction *ok = [UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil];
@@ -885,13 +1422,13 @@ static void LVPresentMenu(void) {
     @try {
         BOOL guard = LVGuardOn();
         NSUInteger n = LVLogCount();
-        NSString *msg = [NSString stringWithFormat:@"버전: %@\n보내기 취소 차단 가드: %@\n훅: %@\n로그: %lu줄 (최대 %d)",
+        NSString *msg = [NSString stringWithFormat:@"버전: %@\n보내기 취소 차단 가드: %@\n훅: %@\n로그: %lu줄 (최대 %d)\n취소됨 기록: %lu건",
                          kLVVersion, guard ? @"ON" : @"OFF", LVHookSummary(),
-                         (unsigned long)n, LV_DIAG_MAX];
+                         (unsigned long)n, LV_DIAG_MAX, (unsigned long)LVUnsentCount()];
         NSString *toggleTitle = guard ? @"보내기 취소 차단 가드 끄기 (현재 ON)"
                                       : @"보내기 취소 차단 가드 켜기 (현재 OFF)";
         gLvSuppressUILog++;
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"LineVanish v1 진단"
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:[kLVVersion stringByAppendingString:@" 진단"]
                                 message:msg preferredStyle:UIAlertControllerStyleAlert];
         UIAlertAction *copy = [UIAlertAction actionWithTitle:@"진단 로그 복사"
                               style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
@@ -946,15 +1483,6 @@ static NSArray<NSString *> *LVChangedKeysOf(id obj) {
     return out;
 }
 
-static BOOL LVHasInterestingKey(NSArray<NSString *> *keys) {
-    for (NSString *k in keys) {
-        if ([k isEqualToString:@"text"] || [k isEqualToString:@"contentMetadata"] ||
-            [k isEqualToString:@"messageType"] || [k isEqualToString:@"sendStatus"] ||
-            [k isEqualToString:@"contentType"] || [k isEqualToString:@"plaintext"]) return YES;
-    }
-    return NO;
-}
-
 static void LVHandleCDChange(NSNotification *note) {
     NSDictionary *ui = note.userInfo;
     if (![ui isKindOfClass:[NSDictionary class]]) return;
@@ -992,7 +1520,7 @@ static void LVHandleCDChange(NSNotification *note) {
             @try {
                 if (LVIsManagedMessage(o)) {
                     NSArray<NSString *> *keys = LVChangedKeysOf(o);
-                    if (LVHasInterestingKey(keys) && msgShown < 12) {
+                    if (msgShown < 12) {
                         msgShown++;
                         LVLogFormat(@"[LV][D] CD-UPD entity=ManagedMessage keys=[%@] %@",
                                     [keys componentsJoinedByString:@","], LVMsgSummary(o));
@@ -1068,10 +1596,45 @@ static void LVHandleCDSave(NSNotification *note) {
 
 #pragma mark - 2) LINE 알림 옵저버
 
+static void LVLogManagedChangeDetail(NSString *tag, id o) {
+    @try {
+        if (LVIsManagedMessage(o)) {
+            NSArray<NSString *> *keys = LVChangedKeysOf(o);
+            LVLogFormat(@"[LV][D] %@ MSG %@ keys=[%@]", tag, LVMsgSummary(o), [keys componentsJoinedByString:@","]);
+        } else if (LVIsManagedChat(o)) {
+            NSArray<NSString *> *keys = LVChangedKeysOf(o);
+            LVLogFormat(@"[LV][D] %@ CHAT %@ keys=[%@]", tag, LVChatSummary(o), [keys componentsJoinedByString:@","]);
+        }
+    } @catch (NSException *e) {}
+}
+
+static void LVLogNotifObjects(NSString *tag, id v) {
+    if (!v) return;
+    @try {
+        if ([v isKindOfClass:[NSSet class]]) {
+            NSInteger i = 0;
+            for (id o in (NSSet *)v) {
+                if (i >= 12) { LVLogFormat(@"[LV][D] %@ more count=%lu", tag, (unsigned long)[(NSSet *)v count]); break; }
+                i++;
+                LVLogManagedChangeDetail(tag, o);
+            }
+        } else if ([v isKindOfClass:[NSArray class]]) {
+            NSInteger i = 0;
+            for (id o in (NSArray *)v) {
+                if (i >= 12) { LVLogFormat(@"[LV][D] %@ more count=%lu", tag, (unsigned long)[(NSArray *)v count]); break; }
+                i++;
+                LVLogManagedChangeDetail(tag, o);
+            }
+        }
+    } @catch (NSException *e) {}
+}
+
 static void LVHandleLineNotif(NSNotification *note) {
     NSString *name = note.name ?: @"?";
     NSDictionary *ui = [note.userInfo isKindOfClass:[NSDictionary class]] ? note.userInfo : nil;
     BOOL always = [name isEqualToString:@"chatUtilWillDeleteMessagesNotification"];
+    BOOL isView = [name rangeOfString:@"ViewContextObjectsDidChange"].location != NSNotFound;
+    BOOL isBg = [name rangeOfString:@"BackgroundContextDidSave"].location != NSNotFound;
     static int updLogs = 0, insLogs = 0, obsLogs = 0, sqLogs = 0, viewLogs = 0, bgLogs = 0, otherLogs = 0;
     if (!always) {
         int *ctr = &otherLogs;
@@ -1079,9 +1642,9 @@ static void LVHandleLineNotif(NSNotification *note) {
         else if ([name rangeOfString:@"chatDidInsertReceivedMessage"].location != NSNotFound) ctr = &insLogs;
         else if ([name rangeOfString:@"managedSquareMessageOBSContentDeleted"].location != NSNotFound) ctr = &sqLogs;
         else if ([name rangeOfString:@"managedMessageOBSContentDeleted"].location != NSNotFound) ctr = &obsLogs;
-        else if ([name rangeOfString:@"ViewContextObjectsDidChange"].location != NSNotFound) ctr = &viewLogs;
-        else if ([name rangeOfString:@"BackgroundContextDidSave"].location != NSNotFound) ctr = &bgLogs;
-        if (__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) >= 25) return;
+        else if (isView) ctr = &viewLogs;
+        else if (isBg) ctr = &bgLogs;
+        if (__atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) >= (isView || isBg ? 120 : 25)) return;
     }
     NSMutableArray *keys = [NSMutableArray array];
     if (ui) {
@@ -1094,6 +1657,19 @@ static void LVHandleLineNotif(NSNotification *note) {
     }
     LVLogFormat(@"[LV][D] NOTIF name=%@ keys=[%@] info=%@",
                 name, [keys componentsJoinedByString:@","], LVUserInfoSummary(ui));
+    if ((isView || isBg) && ui) {
+        @try {
+            NSString *tag = isView ? @"LNOTIF-V" : @"LNOTIF-B";
+            static const char *ck[] = {"updated", "inserted", "deleted", "refreshed"};
+            for (int ci = 0; ci < 4; ci++) {
+                NSString *k = [NSString stringWithUTF8String:ck[ci]];
+                id v = ui[k];
+                if (!v) continue;
+                LVLogFormat(@"[LV][D] %@ key=%@", tag, k);
+                LVLogNotifObjects([NSString stringWithFormat:@"%@/%@", tag, k], v);
+            }
+        } @catch (NSException *e) {}
+    }
 }
 
 static void LVRegisterObservers(void) {
@@ -1208,16 +1784,51 @@ static void LVInstallUIHooks(void) {
     }
 }
 
+static void LVInstallNotificationCenterHooks(void) {
+    Class nc = NSClassFromString(@"NSNotificationCenter");
+    if (!nc) return;
+    id center = nil;
+    @try { center = [NSNotificationCenter defaultCenter]; } @catch (NSException *e) {}
+    if (center) {
+        Class cc = object_getClass(center);
+        if (cc && cc != nc) nc = cc;   // 클러스터 실제 클래스에 직접 건다
+    }
+    int ok = 0;
+    gLvOrigPostNameObjInfo = (void (*)(id, SEL, NSString *, id, NSDictionary *))
+        LVHookMethod(nc, NSSelectorFromString(@"postNotificationName:object:userInfo:"), (IMP)LVHookPostNameObjInfo);
+    if (gLvOrigPostNameObjInfo) ok++;
+    gLvOrigPostNameObj = (void (*)(id, SEL, NSString *, id))
+        LVHookMethod(nc, NSSelectorFromString(@"postNotificationName:object:"), (IMP)LVHookPostNameObj);
+    if (gLvOrigPostNameObj) ok++;
+    gLvOrigPostNotification = (void (*)(id, SEL, NSNotification *))
+        LVHookMethod(nc, NSSelectorFromString(@"postNotification:"), (IMP)LVHookPostNotification);
+    if (gLvOrigPostNotification) ok++;
+    gLvNCHook = (ok > 0);
+}
+
+static void LVInstallCellHooks(void) {
+    Class cell = NSClassFromString(@"_TtC17LineMessagingUIV219ChatBaseMessageCell");
+    if (!cell) return;
+    gLvOrigCellLayoutSubviews = (void (*)(id, SEL))
+        LVHookMethod(cell, NSSelectorFromString(@"layoutSubviews"), (IMP)LVHookCellLayoutSubviews);
+    gLvOrigCellPrepareForReuse = (void (*)(id, SEL))
+        LVHookMethod(cell, NSSelectorFromString(@"prepareForReuse"), (IMP)LVHookCellPrepareForReuse);
+    gLvCellHook = (gLvOrigCellLayoutSubviews != NULL);
+}
+
 static void LVInstallAll(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         gLvObservers = [NSMutableArray array];
+        LVUnsentLoadIfNeeded();
         @try { LVInstallCoreDataHooks(); } @catch (NSException *e) {}
+        @try { LVInstallNotificationCenterHooks(); } @catch (NSException *e) {}
         @try { LVInstallUIHooks(); } @catch (NSException *e) {}
+        @try { LVInstallCellHooks(); } @catch (NSException *e) {}
         @try { LVRegisterObservers(); } @catch (NSException *e) {}
-        LVLogFormat(@"[LV][I] %@ ready bundle=%@ hook [%@] guard=%@",
+        LVLogFormat(@"[LV][I] %@ ready bundle=%@ hook [%@] guard=%@ unsent=%lu",
                     kLVVersion, [[NSBundle mainBundle].bundleIdentifier ?: @"?" copy],
-                    LVHookSummary(), LVGuardOn() ? @"ON" : @"OFF");
+                    LVHookSummary(), LVGuardOn() ? @"ON" : @"OFF", (unsigned long)LVUnsentCount());
         NSLog(@"[LineVanish] %@ ready (%@) guard=%@", kLVVersion, LVHookSummary(), LVGuardOn() ? @"ON" : @"OFF");
     });
 }
