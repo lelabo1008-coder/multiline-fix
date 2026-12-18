@@ -640,8 +640,8 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
                     vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
                     vm_address_t end = ((vm_address_t)start + sec->size + pageSize - 1) &
                                        ~((vm_address_t)pageSize - 1);
-                    kern_return_t kr = mach_vm_protect(mach_task_self(), pg, end - pg, FALSE,
-                                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(end - pg),
+                                                  FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
                     if (kr != KERN_SUCCESS) {
                         NSLog(@"[Vanish][SQL] mprotect fail %s/%s kr=%d", seg->segname, sname, kr);
                         break;
@@ -657,7 +657,7 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
                 vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
                 vm_address_t end = ((vm_address_t)start + sec->size + pageSize - 1) &
                                    ~((vm_address_t)pageSize - 1);
-                mach_vm_protect(mach_task_self(), pg, end - pg, FALSE, VM_PROT_READ);
+                vm_protect(mach_task_self(), pg, (vm_size_t)(end - pg), FALSE, VM_PROT_READ);
             }
         }
     }
