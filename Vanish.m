@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v20 (VNFindBubbleCellFromView 셀 판별 수정 + 좌표 기반 visibleCells 폴백 + UIWindow 서브클래스 sendEvent 훅)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  final (v20 클린 최종본 — 진단 로그·[진단 로그 복사] 제거)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -201,6 +201,12 @@
 //                          UIApplication.windows + connectedScenes(UIWindowScene.windows) 의 실제 클래스를 훅하고,
 //                          창/씬 알림·첫 터치에서도 새 창 클래스를 훅한다.
 //                        — 설정 화면 버전 표기 "Vanish 2.0".
+//                  · final: v20 동작 로직은 그대로 두고 진단 수집만 전면 제거.
+//                        — 흔들기 메뉴 '정보' 섹션에서 [진단 로그 복사] 행 제거(버전·적용 중인 패치 2행만).
+//                        — VNDiagAdd 인메모리 링 버퍼(240줄)·VNDiagCopyText·VNDiagSubviewsSummary 및
+//                          [diag][badge]/[diag][oc]/[diag][chatlist] 진단 블록 전부 제거.
+//                        — VNLog 는 no-op 으로 경량화(분산 로그 출력 없음). 부팅 완료 시 NSLog 1줄만.
+//                        — 설정 화면 버전 표기 "Vanish 1.0 (Final)".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -249,78 +255,12 @@ static void VNSetBool(NSString *key, BOOL value) {
 
 static IMP VNAddOverride(Class cls, SEL sel, IMP newIMP);   // 아래(흔들기 절)에서 정의
 
-#pragma mark - 0) 진단 로그 링 버퍼 (v11 진단 로그판)
+#pragma mark - 0) 로그 헬퍼 (final — 진단 링 버퍼 없음 · VNLog no-op)
 
-// 인메모리 링 버퍼 — 최대 240줄(타임스탬프 없이 간결하게). 흔들기 메뉴 [진단 로그 복사] 로 꺼내 본다.
-// (v16) WRITE bind/text 최대 200회 로그가 링에서 잘리지 않도록 120 → 240.
-#define VN_DIAG_MAX 240
-
-static pthread_mutex_t vnDiagLock = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableArray<NSString *> *vnDiagLines = nil;
-
-static void VNDiagAdd(NSString *line) {
-    if (line.length == 0) return;
-    NSString *s = nil;
-    @try { s = [line copy]; } @catch (NSException *e) { return; }   // 진단 기록이 앱을 방해하면 안 된다
-    if (!s) return;
-    pthread_mutex_lock(&vnDiagLock);
-    if (!vnDiagLines) vnDiagLines = [NSMutableArray arrayWithCapacity:VN_DIAG_MAX + 8];
-    [vnDiagLines addObject:s];
-    NSUInteger n = vnDiagLines.count;
-    if (n > VN_DIAG_MAX) {
-        [vnDiagLines removeObjectsInRange:NSMakeRange(0, n - VN_DIAG_MAX)];
-    }
-    pthread_mutex_unlock(&vnDiagLock);
-}
-
-static NSUInteger VNDiagCount(void) {
-    pthread_mutex_lock(&vnDiagLock);
-    NSUInteger n = vnDiagLines ? vnDiagLines.count : 0;
-    pthread_mutex_unlock(&vnDiagLock);
-    return n;
-}
-
-// 링 버퍼의 로그 전체를 한 문자열로 합쳐 클립보드에 복사한다.
-static NSString *VNDiagCopyText(void) {
-    pthread_mutex_lock(&vnDiagLock);
-    NSString *text = vnDiagLines ? [vnDiagLines componentsJoinedByString:@"\n"] : @"";
-    pthread_mutex_unlock(&vnDiagLock);
-    if (!text) text = @"";
-    [UIPasteboard generalPasteboard].string = text;
-    return text;
-}
-
-// 기존 VNLog(구 NSLog) 자리를 그대로 대체하는 로그 헬퍼 — 콘솔(NSLog) + 진단 링 버퍼에 함께 기록.
+// 최종본: 런타임 진단 링 버퍼·진단 로그를 두지 않는다. 남아 있는 VNLog 호출은 no-op.
 static void VNLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void VNLog(NSString *fmt, ...) {
-    if (!fmt) return;
-    va_list ap;
-    va_start(ap, fmt);
-    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    if (!line) return;
-    NSLog(@"%@", line);
-    VNDiagAdd(line);
-}
-
-// 셀 contentView 서브뷰의 클래스명 요약(1~2단계, 개수 상한, 읽기 전용).
-static NSString *VNDiagSubviewsSummary(UIView *root, int maxDepth) {
-    if (!root || maxDepth <= 0) return @"";
-    NSArray<UIView *> *subs = root.subviews;
-    NSUInteger total = subs.count;
-    NSUInteger n = total > 10 ? 10 : total;
-    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:n + 1];
-    for (NSUInteger i = 0; i < n; i++) {
-        UIView *v = subs[i];
-        NSString *cn = NSStringFromClass([v class]) ?: @"?";
-        if (maxDepth > 1 && v.subviews.count > 0) {
-            NSString *inner = VNDiagSubviewsSummary(v, maxDepth - 1);
-            if (inner.length) cn = [NSString stringWithFormat:@"%@(%@)", cn, inner];
-        }
-        [parts addObject:cn];
-    }
-    if (total > n) [parts addObject:[NSString stringWithFormat:@"+%lu", (unsigned long)(total - n)]];
-    return [parts componentsJoinedByString:@","];
+    (void)fmt;
 }
 
 #pragma mark - 1) 광고 숨김
@@ -2430,8 +2370,6 @@ static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, U
     return target;
 }
 
-static int vnDiagBadgePlacedLogs = 0;    // (v13) 진단 — "[diag][badge] placed ..." 최대 6회
-
 // (v14) frame 기반 배지 배치 — 시간(BubbleStatusStackView) 바로 위 3pt.
 //   · statusRect 있음: bh=18, bw=50, y = statusRect.y - bh - 3
 //       받은: x = statusRect.x (시간 왼쪽 끝 맞춤, x+bw > width-4 → width-bw-4)
@@ -2484,23 +2422,12 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
     badge.alpha = 1.0;
     badge.layer.zPosition = 9999.0;
     [container bringSubviewToFront:badge];
-    if (vnDiagBadgePlacedLogs < 6) {
-        vnDiagBadgePlacedLogs++;
-        CGRect f = badge.frame;
-        VNDiagAdd([NSString stringWithFormat:@"[diag][badge] placed frame=(%.0f,%.0f,%.0f,%.0f) statusRect=(%.0f,%.0f,%.0f,%.0f) targetRect=(%.0f,%.0f,%.0f,%.0f) sent=%d",
-                   f.origin.x, f.origin.y, f.size.width, f.size.height,
-                   statusRect.origin.x, statusRect.origin.y, statusRect.size.width, statusRect.size.height,
-                   target.origin.x, target.origin.y, target.size.width, target.size.height,
-                   sent ? 1 : 0]);
-    }
 }
 
 // (v7) 안전 진단 로그 — media view nil 최대 2회 + record fail 최대 4회 = 합계 6회.
 static int vnMediaNoViewLogs = 0;
 static int vnMediaFailLogs = 0;
 static int vnMediaDiagLogs = 0;      // (v9) cell/mv/msg 진단 로그 최대 6회
-static int vnDiagBadgeCells = 0;     // (v11) 진단 — 채팅방 미디어 배지 상세 로그 최대 10셀
-static int vnDiagCellIvarsLogged = 0; // (v11) 진단 — coordinator 가 nil 이면 셀 ivar 이름 1회만
 
 // 진단용: 셀 트리에서 처음 만난 '...MessageCellView' 클래스 이름(텍스트 말풍선 등 확인용).
 static NSString *VNFindMessageCellClassName(UIView *root) {
@@ -2556,33 +2483,6 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
         }
         // VNCellBubbleMessage 는 텍스트 말풍선의 메시지도 돌려준다 → 미디어 행 레지스트리에 있을 때만 표시.
         hit = recOK && vn_media_contains(chat, log, kind);
-    }
-    // (v11) 진단 로그 ①: 처음 10개 셀의 cell/mv/coord/handler/msg/record/contains/서브뷰 상태 (읽기 전용)
-    if (vnDiagBadgeCells < 10) {
-        vnDiagBadgeCells++;
-        NSString *subs = VNDiagSubviewsSummary(cell.contentView, 2);
-        VNDiagAdd([NSString stringWithFormat:@"[diag][badge] #%d cell=%@ mv=%@ coord=%@ handler=%@ msg=%@ recOK=%d why=%@ chat=%lld log=%lld kind=%d contains=%d subs=[%@]",
-                   vnDiagBadgeCells,
-                   NSStringFromClass([cell class]) ?: @"?",
-                   mv ? NSStringFromClass([mv class]) : @"nil",
-                   coord ? NSStringFromClass(object_getClass(coord)) : @"nil",
-                   handler ? NSStringFromClass(object_getClass(handler)) : @"nil",
-                   msg ? NSStringFromClass(object_getClass(msg)) : @"nil",
-                   recOK ? 1 : 0, why ?: @"-", chat, log, kind, hit ? 1 : 0, subs]);
-        if (!coord && !vnDiagCellIvarsLogged) {
-            vnDiagCellIvarsLogged = 1;
-            Class cc = object_getClass(cell);
-            unsigned int ivn = 0;
-            Ivar *ivs = cc ? class_copyIvarList(cc, &ivn) : NULL;
-            NSMutableArray<NSString *> *names = [NSMutableArray array];
-            for (unsigned int i = 0; i < ivn && i < 64; i++) {
-                const char *nm = ivs ? ivar_getName(ivs[i]) : NULL;
-                if (nm) { NSString *s = [NSString stringWithUTF8String:nm]; if (s) [names addObject:s]; }
-            }
-            if (ivs) free(ivs);
-            VNDiagAdd([NSString stringWithFormat:@"[diag][badge] coord nil — cell %@ own ivars(%u)=[%@]",
-                       NSStringFromClass(cc) ?: @"?", ivn, [names componentsJoinedByString:@","]]);
-        }
     }
     if (!msg) {
         if (oldBadge) oldBadge.hidden = YES;
@@ -3273,8 +3173,6 @@ static int vnOpenChatRefreshCount = 0;
 static int vnOpenChatRefreshFailLogs = 0;
 static BOOL vnOpenChatRefreshPending = NO;
 static BOOL vnOpenChatCollapse = YES;   // vanish.ads.hidden
-static int vnDiagOCCells = 0;           // (v11) 진단 — 오픈채팅 willDisplayCell 로그 최대 20
-static int vnDiagAdMoveLogs = 0;        // (v11) 진단 — 광고 셀 didMoveToWindow 로그 최대 10회
 
 static BOOL VNOCIsAdClassName(NSString *cn) {
     if (cn.length == 0) return NO;
@@ -3388,22 +3286,6 @@ static void VNOCWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITab
     if (!vnOpenChatCollapse || !indexPath) return;
     if (!cell || ![cell isKindOfClass:[UITableViewCell class]]) return;
     BOOL isAd = VNOCIsAdCell(cell);
-    // (v11) 진단 로그 ②: 처음 20셀의 section-row / 클래스 / 높이 / hidden / 서브뷰 1단계 (읽기 전용)
-    if (vnDiagOCCells < 20) {
-        vnDiagOCCells++;
-        BOOL wasHidden = cell.hidden;
-        NSString *cn = NSStringFromClass([cell class]) ?: @"?";
-        NSString *subs = VNDiagSubviewsSummary(cell.contentView, 1);
-        NSString *joined = [NSString stringWithFormat:@"%@,%@", cn, subs];
-        int fFeed = [joined localizedCaseInsensitiveContainsString:@"FeedAD"] ? 1 : 0;
-        int fSkel = [joined localizedCaseInsensitiveContainsString:@"Skeleton"] ? 1 : 0;
-        int fBiz  = [joined localizedCaseInsensitiveContainsString:@"BizBoard"] ? 1 : 0;
-        int fAd   = [joined localizedCaseInsensitiveContainsString:@"AdFit"] ? 1 : 0;
-        VNDiagAdd([NSString stringWithFormat:@"[diag][oc] #%d %ld-%ld cell=%@ h=%.1f hidden=%d ad=%d flags=FeedAD:%d,Skeleton:%d,BizBoard:%d,AdFit:%d subs=[%@]",
-                   vnDiagOCCells, (long)indexPath.section, (long)indexPath.row, cn,
-                   (double)cell.frame.size.height, wasHidden ? 1 : 0, isAd ? 1 : 0,
-                   fFeed, fSkel, fBiz, fAd, subs]);
-    }
     if (isAd) {
         cell.hidden = YES;
         cell.clipsToBounds = YES;
@@ -3502,14 +3384,6 @@ static CGFloat VNOCEstimatedHeightForRowGuarded(id self, SEL _cmd, UITableView *
 static void VNOCAdCellDidMoveToWindow(id self, SEL _cmd) {
     IMP orig = VNOrigFor(self, _cmd);
     if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-    // (v11) 진단 로그 ②: 호출 여부 + tv/ip 값 (최대 10회, 읽기 전용)
-    BOOL diag = (vnDiagAdMoveLogs < 10);
-    if (diag) {
-        vnDiagAdMoveLogs++;
-        UITableViewCell *c0 = [self isKindOfClass:[UITableViewCell class]] ? (UITableViewCell *)self : nil;
-        VNDiagAdd([NSString stringWithFormat:@"[diag][oc] adCell didMoveToWindow called cell=%@ win=%d insideHeightQuery=%d",
-                   NSStringFromClass([self class]) ?: @"?", (c0 && c0.window) ? 1 : 0, vnOCInsideHeightQuery]);
-    }
     if (!vnOpenChatCollapse) return;
     if (vnOCInsideHeightQuery) return;                  // 높이 계산 중 재진입 금지(테이블 조회 금지)
     if (![self isKindOfClass:[UITableViewCell class]]) return;
@@ -3521,13 +3395,8 @@ static void VNOCAdCellDidMoveToWindow(id self, SEL _cmd) {
     for (int i = 0; i < 24 && v; i++, v = v.superview) {
         if ([v isKindOfClass:[UITableView class]]) { tv = (UITableView *)v; break; }
     }
-    if (!tv) { if (diag) VNDiagAdd(@"[diag][oc] adCell didMoveToWindow tv=nil"); return; }
+    if (!tv) return;
     NSIndexPath *ip = [tv indexPathForCell:cell];
-    if (diag) {
-        VNDiagAdd([NSString stringWithFormat:@"[diag][oc] adCell didMoveToWindow tv=%@ ip=%@",
-                   NSStringFromClass([tv class]) ?: @"?",
-                   ip ? [NSString stringWithFormat:@"%ld-%ld", (long)ip.section, (long)ip.row] : @"nil"]);
-    }
     if (!ip) return;
     id vc = VNOCDelegateForTable(tv);
     if (!vc) return;
@@ -3599,13 +3468,14 @@ static void VNHookOpenChatsTable(void) {
           n, moveHooked ? @"ok" : @"skip", vnOpenChatCollapse ? @"on" : @"off");
 }
 
-#pragma mark - 2-e) 일반채팅 탭 상단 공백 진단 (v11, 읽기 전용)
+#pragma mark - 2-e) 일반채팅 탭 상단 광고 셀 방어
 
 // ChatListViewController(_TtC9KakaoTalk22ChatListViewController) 의 자기 method list 에 있는
 //   -collectionView:willDisplayCell:forItemAtIndexPath: (v40@0:8@16@24@32)
-// 를 안전하게 스위즐한다. 원본을 먼저 호출한 뒤 section<=2 · item<5 셀의 첫 20회만
-// 클래스/높이/서브뷰를 기록한다. 셀을 숨기거나 높이를 바꾸거나 뷰를 다시 부르지 않는다.
-static int vnDiagChatListLogs = 0;
+// 를 안전하게 스위즐한다. 원본을 먼저 호출한 뒤, section<=2 · item<5 상단 영역의 첫 20셀까지
+// 남아 있는 비즈보드/광고 셀을 화면에서 숨긴다(높이·행 수는 건드리지 않는다).
+// (final) 진단 로그 블록을 제거하되, 원래 로그 상한(20셀)이 함께 막던 이 방어 범위는 그대로 유지한다.
+static int vnChatListTopCellsSeen = 0;
 
 static void VNChatListWillDisplayCell(id self, SEL _cmd, UICollectionView *collectionView,
                                       UICollectionViewCell *cell, NSIndexPath *indexPath) {
@@ -3613,21 +3483,8 @@ static void VNChatListWillDisplayCell(id self, SEL _cmd, UICollectionView *colle
     if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, collectionView, cell, indexPath);
     if (!indexPath) return;
     if (indexPath.section > 2 || indexPath.item >= 5) return;
-    if (vnDiagChatListLogs >= 20) return;
-    vnDiagChatListLogs++;
-    NSString *cn = cell ? (NSStringFromClass([cell class]) ?: @"?") : @"nil";
-    CGFloat h = cell ? cell.frame.size.height : -1.0;
-    NSString *subs = cell ? VNDiagSubviewsSummary(cell.contentView, 1) : @"";
-    int hid = cell ? (cell.hidden ? 1 : 0) : 0;
-    NSString *joined = [NSString stringWithFormat:@"%@,%@", cn, subs];
-    int fFeed = [joined localizedCaseInsensitiveContainsString:@"FeedAD"] ? 1 : 0;
-    int fSkel = [joined localizedCaseInsensitiveContainsString:@"Skeleton"] ? 1 : 0;
-    int fBiz  = [joined localizedCaseInsensitiveContainsString:@"BizBoard"] ? 1 : 0;
-    int fAd   = [joined localizedCaseInsensitiveContainsString:@"AdFit"] ? 1 : 0;
-    int fAi   = [joined localizedCaseInsensitiveContainsString:@"AISummary"] ? 1 : 0;
-    VNDiagAdd([NSString stringWithFormat:@"[diag][chatlist] #%d %ld-%ld cell=%@ h=%.1f hidden=%d flags=FeedAD:%d,Skeleton:%d,BizBoard:%d,AdFit:%d,AISummary:%d subs=[%@]",
-               vnDiagChatListLogs, (long)indexPath.section, (long)indexPath.item, cn, (double)h, hid,
-               fFeed, fSkel, fBiz, fAd, fAi, subs]);
+    if (vnChatListTopCellsSeen >= 20) return;
+    vnChatListTopCellsSeen++;
     // (v12) 일반채팅 상단 비즈보드/광고 셀 방어: 바이너리 canDisplayBizboard 패치로 섹션 자체가
     //   안 생기도록 했고, 혹시 남아도 셀을 화면에서 숨긴다(높이는 섹션 레이아웃이 정하므로 건드리지 않음).
     if (cell) {
@@ -3726,7 +3583,7 @@ static void VNHookChatList(void) {
     switch (section) {
         case 0: return 3;
         case 1: return 2;
-        default: return 3;   // (v11) 버전 · 적용 중인 패치 · 진단 로그 복사
+        default: return 2;   // 버전 · 적용 중인 패치
     }
 }
 
@@ -3790,32 +3647,15 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 2.0";
+            cell.detailTextLabel.text = @"Vanish 1.0 (Final)";
             cell.textLabel.textColor = [UIColor labelColor];
-        } else if (indexPath.row == 1) {
+        } else {
             cell.textLabel.text = @"적용 중인 패치";
             cell.detailTextLabel.text = @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
             cell.textLabel.textColor = [UIColor labelColor];
-        } else {
-            cell.textLabel.text = @"진단 로그 복사";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"최근 런타임 진단 로그(%lu줄)를 클립보드에 복사", (unsigned long)VNDiagCount()];
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     }
     return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 2 || indexPath.row != 2) return;
-    VNDiagCopyText();
-    NSUInteger n = VNDiagCount();
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"진단 로그"
-        message:[NSString stringWithFormat:@"복사 완료 (%lu줄)", (unsigned long)n]
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)adsChanged:(UISwitch *)sw {
@@ -4013,7 +3853,7 @@ static void VanishInit(void) {
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
-        VNLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
+        NSLog(@"[Vanish] Final ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
               vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip",
               (unsigned long)vn_deleted_store_count());
