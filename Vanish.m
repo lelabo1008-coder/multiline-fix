@@ -1788,7 +1788,7 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     // 재사용·다른 anchor 대비: 이전 배지와 그 제약을 제거한 뒤 새로 만든다(제약 충돌 방지).
     if (oldBadge) [oldBadge removeFromSuperview];
 
-    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectZero];
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     badge.text = @" [삭제됨] ";
     badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
     badge.textColor = [UIColor whiteColor];
