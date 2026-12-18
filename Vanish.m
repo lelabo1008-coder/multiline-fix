@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v9
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v10
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -53,6 +53,13 @@
 //                        heightForRow/estimatedHeightForRow 에 보이는 셀 직접 판별 폴백 +
 //                        광고 셀 -didMoveToWindow 스위즐(indexPath 등록) + didEndDisplayingCell 정리 +
 //                        갱신 상한 32 → 256.
+//                  · v10: v9 실행 즉시 강제종료 원인 수정 — VNOCRowShouldCollapse 가 높이 질의 중에
+//                        [tableView cellForRowAtIndexPath:] 를 불러 UIKit 이 행 데이터를 만들며
+//                        heightForRowAtIndexPath: 를 다시 호출 → 무한 재귀(스택 오버플로우)로
+//                        부팅 직후 흰 화면 상태에서 죽었다. 테이블 조회를 제거하고 set 조회만 하며,
+//                        높이 훅에 재진입 가드를 둔다. VNAddOverride 의 fallback 은
+//                        method_setImplementation → class_replaceMethod 로 바꿔 상위 클래스 전역
+//                        교체 위험을 없앴다.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -1791,17 +1798,41 @@ static void VNOCWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITab
     }
 }
 
-// (v9) 광고 행(높이 0) 판정: set 기록이 없거나 indexPath 가 어긋나도
-//      높이를 묻는 시점에 그 indexPath 의 '보이는 셀'이 광고 셀이면 0 으로 접는다.
+// 광고 행(높이 0) 판정: willDisplayCell / didMoveToWindow 가 등록한 set 만 본다.
+// (v10 — v9 실행 즉시 강제종료의 원인 수정)
+//   v9 는 여기서 [tableView cellForRowAtIndexPath:indexPath] 로 '보이는 셀'을 확인했는데,
+//   -[UITableView cellForRowAtIndexPath:] 는 행 데이터(row data)를 만들면서
+//   tableView:heightForRowAtIndexPath: / estimatedHeightForRowAtIndexPath: 를 **다시 호출**한다
+//   (실측 백트레이스: cellForRowAtIndexPath: → _visibleGlobalRowsInRect: → UITableViewRowData
+//    numberOfRows → _ensureSectionOffsetIsValidForSection: → UISectionRowData refreshWithSection:
+//    → tableView:heightForRowAtIndexPath:). 그래서
+//   heightForRow → cellForRow → heightForRow → … 무한 재귀(5만 프레임 이상) → 스택 오버플로우 SIGSEGV.
+//   부팅 직후 오픈채팅 표가 첫 레이아웃에서 행 높이를 처음 물을 때 set 이 비어 있어
+//   곧바로 이 줄이 실행되므로, 셀이 하나도 그려지기 전에(흰 화면) 앱이 즉시 종료된다.
+//   → 높이 질의 중에는 테이블에 절대 되묻지 않는다(셀 등록은 willDisplayCell/didMoveToWindow 담당).
+static _Thread_local int vnOCInsideHeightQuery = 0;   // 높이 질의 재진입 가드
+
 static BOOL VNOCRowShouldCollapse(id self, UITableView *tableView, NSIndexPath *indexPath) {
+    (void)tableView;
     if (!vnOpenChatCollapse || !indexPath) return NO;
-    if (VNOCSetContains(self, indexPath)) return YES;
-    UITableViewCell *c = [tableView cellForRowAtIndexPath:indexPath];
-    if (c && VNOCIsAdCell(c)) return YES;
-    return NO;
+    return VNOCSetContains(self, indexPath);
 }
 
+// 재진입 가드 래퍼 — 안쪽에서 어떤 UIKit 조회도 하지 않고 원본만 호출한다.
+static CGFloat VNOCHeightForRowGuarded(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath);
+
 static CGFloat VNOCHeightForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    if (vnOCInsideHeightQuery) {
+        IMP o = VNOrigFor(self, _cmd);
+        return o ? ((CGFloat (*)(id, SEL, id, id))o)(self, _cmd, tableView, indexPath) : UITableViewAutomaticDimension;
+    }
+    vnOCInsideHeightQuery++;
+    CGFloat h = VNOCHeightForRowGuarded(self, _cmd, tableView, indexPath);
+    vnOCInsideHeightQuery--;
+    return h;
+}
+
+static CGFloat VNOCHeightForRowGuarded(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
     if (VNOCRowShouldCollapse(self, tableView, indexPath)) {
         int k = __atomic_fetch_add(&vnOpenChatZeroLogs, 1, __ATOMIC_RELAXED);
         if (k < 8) NSLog(@"[Vanish][oc] height 0 for ad row %ld-%ld", (long)indexPath.section, (long)indexPath.row);
@@ -1812,7 +1843,20 @@ static CGFloat VNOCHeightForRow(id self, SEL _cmd, UITableView *tableView, NSInd
     return ((CGFloat (*)(id, SEL, id, id))orig)(self, _cmd, tableView, indexPath);
 }
 
+static CGFloat VNOCEstimatedHeightForRowGuarded(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath);
+
 static CGFloat VNOCEstimatedHeightForRow(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    if (vnOCInsideHeightQuery) {
+        IMP o = VNOrigFor(self, _cmd);
+        return o ? ((CGFloat (*)(id, SEL, id, id))o)(self, _cmd, tableView, indexPath) : UITableViewAutomaticDimension;
+    }
+    vnOCInsideHeightQuery++;
+    CGFloat h = VNOCEstimatedHeightForRowGuarded(self, _cmd, tableView, indexPath);
+    vnOCInsideHeightQuery--;
+    return h;
+}
+
+static CGFloat VNOCEstimatedHeightForRowGuarded(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
     if (VNOCRowShouldCollapse(self, tableView, indexPath)) {
         int k = __atomic_fetch_add(&vnOpenChatZeroLogs, 1, __ATOMIC_RELAXED);
         if (k < 8) NSLog(@"[Vanish][oc] estimated height 0 for ad row %ld-%ld", (long)indexPath.section, (long)indexPath.row);
@@ -1830,8 +1874,10 @@ static void VNOCAdCellDidMoveToWindow(id self, SEL _cmd) {
     IMP orig = VNOrigFor(self, _cmd);
     if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
     if (!vnOpenChatCollapse) return;
+    if (vnOCInsideHeightQuery) return;                  // 높이 계산 중 재진입 금지(테이블 조회 금지)
     if (![self isKindOfClass:[UITableViewCell class]]) return;
     UITableViewCell *cell = (UITableViewCell *)self;
+    if (!cell.window) return;                           // window 에서 떨어질 때는 등록하지 않는다
     if (!VNOCIsAdCell(cell)) return;
     UIView *v = cell.superview;
     UITableView *tv = nil;
@@ -1865,6 +1911,7 @@ static void VNOCDidEndDisplayingCell(id self, SEL _cmd, UITableView *tableView, 
     IMP orig = VNOrigFor(self, _cmd);
     if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, tableView, cell, indexPath);
     if (!vnOpenChatCollapse || !indexPath) return;
+    if (vnOCInsideHeightQuery) return;                  // 높이 계산 중 재진입 금지
     if (!cell || ![cell isKindOfClass:[UITableViewCell class]]) return;
     if (VNOCIsAdCell(cell)) return;
     BOOL changed = NO;
@@ -2030,7 +2077,7 @@ static void VNHookOpenChatsTable(void) {
     } else {
         cell.textLabel.text = (indexPath.row == 0) ? @"버전" : @"적용 중인 패치";
         cell.detailTextLabel.text = (indexPath.row == 0)
-            ? @"Vanish 1.0 (SQL 투영 + 타입필터 + 삭제표시 + 복호화·미디어 배지 + 오픈채팅 광고 공백)"
+            ? @"Vanish 1.1 (SQL 투영 + 타입필터 + 삭제표시 + 복호화·미디어 배지 + 오픈채팅 광고 공백)"
             : @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
         cell.textLabel.textColor = [UIColor labelColor];
     }
@@ -2169,10 +2216,14 @@ static IMP VNAddOverride(Class cls, SEL sel, IMP newIMP) {
     if (class_addMethod(cls, sel, newIMP, types)) {
         return superIMP;                  // 새로 얹었으니 원래(상속) 구현을 그대로 호출
     }
-    Method own = class_getInstanceMethod(cls, sel);
-    IMP prev = method_getImplementation(own);
-    method_setImplementation(own, newIMP);
-    return prev;
+    // (v10) 여기서 class_getInstanceMethod 로 다시 찾은 Method 는 '클래스 자신의 것'이 아니라
+    //        상속받은 것일 수 있다(예: Swift 셀이 didMoveToWindow 를 직접 구현하지 않은 경우).
+    //        그 Method 에 method_setImplementation 을 하면 UIView/UITableViewCell 같은 상위 클래스의
+    //        구현이 앱 전체에서 바뀌어 버린다(다른 모든 뷰의 didMoveToWindow 가 사라짐).
+    //        → class_replaceMethod 는 '클래스 자신의 method list' 안에서만 교체/추가하므로 안전하다.
+    //        (클래스가 자기 구현을 갖고 있었다면 superIMP 가 곧 그 구현이라 반환값도 그대로 맞다)
+    class_replaceMethod(cls, sel, newIMP, types);
+    return superIMP;
 }
 
 static void VNInstallShakeHooks(void) {
