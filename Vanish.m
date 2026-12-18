@@ -595,13 +595,24 @@ static BOOL vn_section_is_pointer_table(const char *name) {
     return NO;
 }
 
+static const char *vn_base_name(const char *path) {
+    if (!path) return "";
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// 슬롯 값이 (a) 라이브러리에서 dlsym 한 주소와 같거나 (b) dladdr 로 보면 그 라이브러리의
+// 같은 이름 심볼이면 그 슬롯을 우리 함수로 바꾼다. (b)는 주소 비교가 빗나가도 잡아 준다.
+// 처음 만난 원본 주소는 realOut 으로 돌려준다(그 이미지가 실제로 부르던 함수).
 static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symName,
-                              void *replacement, void *realAddr, int isConstProtect) {
-    if (!mh || !replacement || !realAddr) return 0;
+                              void *replacement, void *realHint, const char *libPath,
+                              void **realOut, int isConstProtect) {
+    if (!mh || !replacement) return 0;
     const uint8_t *base = (const uint8_t *)mh;
     int rebound = 0;
     uintptr_t textVmaddr = 0;
     BOOL haveText = NO;
+    const char *baseName = vn_base_name(libPath);
 
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
         const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
@@ -617,7 +628,7 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
     }
     if (!haveText) return 0;
 
-    uintptr_t realMasked = (uintptr_t)realAddr & 0x0000FFFFFFFFFFFFULL;
+    uintptr_t realMasked = (uintptr_t)realHint & 0x0000FFFFFFFFFFFFULL;
 
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
         const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
@@ -647,8 +658,24 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
                 uintptr_t *slot = (uintptr_t *)(start + k * 8);
                 uintptr_t cur = 0;
                 memcpy(&cur, slot, sizeof(cur));
-                if (!(cur == (uintptr_t)realAddr ||
-                      (cur & 0x0000FFFFFFFFFFFFULL) == realMasked)) continue;
+                if (cur == 0) continue;
+
+                BOOL hit = NO;
+                if (realHint && (cur == (uintptr_t)realHint ||
+                                 (cur & 0x0000FFFFFFFFFFFFULL) == realMasked)) {
+                    hit = YES;
+                }
+                if (!hit && baseName && baseName[0]) {
+                    Dl_info info;
+                    if (dladdr((const void *)cur, &info) && info.dli_sname &&
+                        strcmp(info.dli_sname, symName) == 0 && info.dli_fname &&
+                        strcmp(vn_base_name(info.dli_fname), baseName) == 0) {
+                        hit = YES;
+                    }
+                }
+                if (!hit) continue;
+
+                if (realOut && *realOut == NULL) *realOut = (void *)cur;
                 if (isConst && !didProtect) {
                     kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg),
                                                   FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
@@ -668,7 +695,7 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
         }
     }
     if (rebound > 0) {
-        NSLog(@"[Vanish][SQL] %s rebound %d slot(s)", symName, rebound);
+        NSLog(@"[Vanish][SQL] %s rebound %d slot(s) in %s", symName, rebound, baseName);
     }
     return rebound;
 }
@@ -705,12 +732,33 @@ static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
                            void *hookPrepare, void *hookV2, void *hookV3,
                            void *hookBind, void *hookColumn) {
     if (!L || !mh) return;
-    if (L->prepare_v2) vn_rebind_in_image(mh, "sqlite3_prepare_v2", hookV2, (void *)L->prepare_v2, 1);
-    if (L->prepare_v3) vn_rebind_in_image(mh, "sqlite3_prepare_v3", hookV3, (void *)L->prepare_v3, 1);
-    if (L->prepare)    vn_rebind_in_image(mh, "sqlite3_prepare", hookPrepare, (void *)L->prepare, 1);
-    if (L->bind_int64) vn_rebind_in_image(mh, "sqlite3_bind_int64", hookBind, (void *)L->bind_int64, 1);
-    if (L->column_int64)
-        vn_rebind_in_image(mh, "sqlite3_column_int64", hookColumn, (void *)L->column_int64, 1);
+    void *cap = NULL;
+    if (L->prepare_v2) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_prepare_v2", hookV2, (void *)L->prepare_v2, L->libName, &cap, 1);
+        if (cap) L->prepare_v2 = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))cap;
+    }
+    if (L->prepare_v3) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_prepare_v3", hookV3, (void *)L->prepare_v3, L->libName, &cap, 1);
+        if (cap) L->prepare_v3 = (int (*)(sqlite3 *, const char *, int, unsigned int,
+                                          sqlite3_stmt **, const char **))cap;
+    }
+    if (L->prepare) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_prepare", hookPrepare, (void *)L->prepare, L->libName, &cap, 1);
+        if (cap) L->prepare = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))cap;
+    }
+    if (L->bind_int64) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_bind_int64", hookBind, (void *)L->bind_int64, L->libName, &cap, 1);
+        if (cap) L->bind_int64 = (int (*)(sqlite3_stmt *, int, long long))cap;
+    }
+    if (L->column_int64) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_column_int64", hookColumn, (void *)L->column_int64, L->libName, &cap, 1);
+        if (cap) L->column_int64 = (long long (*)(sqlite3_stmt *, int))cap;
+    }
 }
 
 static void VNInstallSQLHooks(void) {
