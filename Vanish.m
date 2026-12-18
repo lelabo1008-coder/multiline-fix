@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v7
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v8
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -38,6 +38,12 @@
 //                        willDisplayCell 에서 광고 셀(FeedAD/BizBoard/AdFit)을 판별해 indexPath 를 set 에
 //                        기록하고, heightForRow / estimatedHeightForRow 가 그 행에 0.0 을 반환(헤더 6.0 도 0).
 //                        일반 채팅방 행은 set 에 없으면 원본 호출 그대로.
+//                  · v8: (v7 실행 즉시 강제종료 원인 수정) 오픈채팅 테이블은 UITableViewDiffableDataSource
+//                        기반이라 v7 이 willDisplayCell 직후 dispatch_async 로 부르던
+//                        reloadRowsAtIndexPaths:withRowAnimation: 이 스냅샷 적용/행 수 변경과 겹치면
+//                        NSInternalInconsistencyException 으로 앱이 즉시 종료된다 → reloadRows 호출을
+//                        완전히 제거하고, 행 삽입·삭제 없이 높이만 다시 계산하는
+//                        beginUpdates/endUpdates(1회 합침, window 표시 중일 때만, @try/@catch 격리)로 교체.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -1549,7 +1555,7 @@ static void VNHookMediaBadge(void) {
           NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView") ? @"ok" : @"missing");
 }
 
-#pragma mark - 2-d) 오픈채팅 탭 위·아래 광고 행 공백 제거 (v7)
+#pragma mark - 2-d) 오픈채팅 탭 위·아래 광고 행 공백 제거 (v7 → v8 안전 갱신)
 
 // 26.11.0 실측 (reports/vanish_26.11.0_v6_build.md §2-1 및 후속 추적):
 //   · _TtC9KakaoTalk28OpenChatsTableViewController 의 ObjC 노출 delegate:
@@ -1565,13 +1571,25 @@ static void VNHookMediaBadge(void) {
 //   → willDisplayCell 에서 광고 셀로 판별된 indexPath 만 set 에 기록하고,
 //     heightForRow / estimatedHeightForRow 가 그 indexPath 에 0.0 을 반환하게 한다.
 //     광고가 아닌 셀이 보이면 그 indexPath 는 set 에서 즉시 제거(일반 채팅방 행 오탐 방지).
-//     set 이 바뀐 indexPath 만 dispatch_async(main) 으로 reloadRowsAtIndexPaths 1회(루프 방지: set 변화 시에만).
+//     set 이 바뀐 때만 dispatch_async(main) 으로 높이 재계산 1회(루프 방지: set 변화 시에만).
+//   · v8: 이 테이블의 dataSource 는 UITableViewDiffableDataSource 다. v7 은 행 높이를 다시 묻기 위해
+//     reloadRowsAtIndexPaths:withRowAnimation: 을 불렀는데, reloadRows 는 내부적으로 delete+insert
+//     배치 갱신이고 diffable 스냅샷 적용(행 수 변경)과 겹치면
+//     NSInternalInconsistencyException(Invalid update: invalid number of rows …) 을 던져 앱이 종료된다.
+//     → reloadRows 를 완전히 제거하고, 행을 건드리지 않고 높이만 다시 묻는
+//       beginUpdates/endUpdates 로 교체했다(동기 1회 합침 · window 에 없으면 생략 · @try/@catch 격리).
+//   · 검증(26.11.0 바이너리): 네 delegate 메서드의 ObjC 타입 인코딩
+//       willDisplayCell v40@0:8@16@24@32 / heightForRow·estimatedHeightForRow d32@0:8@16@24 /
+//       heightForHeader d32@0:8@16q24 — 훅 함수 시그니처·CGFloat(d0) 반환과 일치.
 static char kVNOpenChatAdSetKey;
 static char kVNOpenChatTableKey;
 static pthread_mutex_t vnOpenChatLock = PTHREAD_MUTEX_INITIALIZER;
 static int vnOpenChatAdLogs = 0;
 static int vnOpenChatReloadLogs = 0;
 static int vnOpenChatZeroLogs = 0;
+static int vnOpenChatRefreshCount = 0;
+static int vnOpenChatRefreshFailLogs = 0;
+static BOOL vnOpenChatRefreshPending = NO;
 static BOOL vnOpenChatCollapse = YES;   // vanish.ads.hidden
 
 static BOOL VNOCIsAdClassName(NSString *cn) {
@@ -1634,24 +1652,33 @@ static BOOL VNOCSetSectionHasAd(id vc, NSInteger section) {
     return found;
 }
 
-// set 이 바뀐 행만 높이를 다시 물어보도록 1회 리로드한다.
-static void VNOCScheduleReload(id vc, UITableView *tv, NSIndexPath *ip, BOOL isAd) {
-    if (!vc || !tv || !ip) return;
+// set 이 바뀌었을 때 행을 넣고 빼지 않고 높이만 다시 물어보게 한다(reloadRows 금지 — diffable 충돌).
+static void VNOCScheduleHeightRefresh(id vc, UITableView *tv) {
+    if (!vc || !tv) return;
     // tableView 는 VC 뷰 계층이 소유하고 tv.delegate/dataSource 는 weak 라 강한 연관참조로 순환이 없다.
     objc_setAssociatedObject(vc, &kVNOpenChatTableKey, tv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSIndexPath *target = [NSIndexPath indexPathForRow:ip.row inSection:ip.section];
+    if (vnOpenChatRefreshPending) return;          // 같은 런루프 턴의 여러 셀 변경은 1회 갱신으로 합친다
+    vnOpenChatRefreshPending = YES;
     __weak UITableView *weakTV = tv;
     dispatch_async(dispatch_get_main_queue(), ^{
+        vnOpenChatRefreshPending = NO;
         UITableView *t = weakTV;
         if (!t) return;
-        NSInteger ns = [t numberOfSections];
-        if (target.section < 0 || target.section >= ns) return;
-        NSInteger nr = [t numberOfRowsInSection:target.section];
-        if (target.row < 0 || target.row >= nr) return;
+        if (!vnOpenChatCollapse) return;
+        if (t.window == nil) return;               // 화면에 없으면 다음에 보일 때 heightForRow 가 0 을 반환
+        if (vnOpenChatRefreshCount >= 32) return;  // 안전 상한
+        vnOpenChatRefreshCount++;
         int k = __atomic_fetch_add(&vnOpenChatReloadLogs, 1, __ATOMIC_RELAXED);
-        if (k < 8) NSLog(@"[Vanish][oc] reload row %ld-%ld (%@)", (long)target.section, (long)target.row,
-                         isAd ? @"ad→0" : @"chat→orig");
-        [t reloadRowsAtIndexPaths:@[target] withRowAnimation:UITableViewRowAnimationNone];
+        if (k < 8) NSLog(@"[Vanish][oc] height refresh (begin/endUpdates)");
+        @try {
+            [t beginUpdates];
+            [t endUpdates];
+        } @catch (NSException *e) {
+            if (vnOpenChatRefreshFailLogs < 4) {
+                vnOpenChatRefreshFailLogs++;
+                NSLog(@"[Vanish][oc] height refresh skipped — %@: %@", e.name ?: @"?", e.reason ?: @"?");
+            }
+        }
     });
 }
 
@@ -1681,7 +1708,7 @@ static void VNOCWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITab
             if (k < 8) NSLog(@"[Vanish][oc] ad row detected — cell %@ (%ld-%ld)",
                              NSStringFromClass([cell class]), (long)indexPath.section, (long)indexPath.row);
         }
-        VNOCScheduleReload(self, tableView, indexPath, isAd);
+        VNOCScheduleHeightRefresh(self, tableView);
     }
 }
 
@@ -1840,7 +1867,7 @@ static void VNHookOpenChatsTable(void) {
     } else {
         cell.textLabel.text = (indexPath.row == 0) ? @"버전" : @"적용 중인 패치";
         cell.detailTextLabel.text = (indexPath.row == 0)
-            ? @"Vanish 0.8 (SQL 투영 + 타입필터 + 삭제표시 + 복호화·미디어 배지 + 오픈채팅 광고 공백)"
+            ? @"Vanish 0.9 (SQL 투영 + 타입필터 + 삭제표시 + 복호화·미디어 배지 + 오픈채팅 광고 공백)"
             : @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
         cell.textLabel.textColor = [UIColor labelColor];
     }
