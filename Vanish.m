@@ -1415,6 +1415,11 @@ static BOOL VNMediaCellRecord(UIView *cellView, long long *outChat, long long *o
     return YES;
 }
 
+// CGRectIsEmpty / CGRectZero 등 외부 심볼은 링크하지 않고(CoreGraphics 미연결) 직접 계산한다.
+static inline BOOL VNRectEmpty(CGRect r) {
+    return (r.size.width <= 0.0 || r.size.height <= 0.0);
+}
+
 // 배지 기준 뷰: mediaContentBubbleView → mediaContentView → 말풍선 뷰 자체 순.
 static UIView *VNMediaBadgeAnchor(UIView *mv) {
     NSArray<NSString *> *names = @[@"mediaContentBubbleView", @"mediaContentView"];
@@ -1422,7 +1427,7 @@ static UIView *VNMediaBadgeAnchor(UIView *mv) {
         id o = VNIvarObject(mv, nm.UTF8String);
         if ([o isKindOfClass:[UIView class]]) {
             UIView *v = (UIView *)o;
-            if (!CGRectIsEmpty(v.bounds) && [v isDescendantOfView:mv]) return v;
+            if (!VNRectEmpty(v.bounds) && [v isDescendantOfView:mv]) return v;
         }
     }
     return mv;
@@ -1440,7 +1445,7 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
         return;
     }
     if (!badge) {
-        badge = [[UILabel alloc] initWithFrame:CGRectZero];
+        badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
         badge.text = @"[삭제됨]";
         badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
         badge.textColor = [UIColor whiteColor];
@@ -1458,12 +1463,12 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     [mv bringSubviewToFront:badge];
     UIView *anchor = VNMediaBadgeAnchor(mv);
     CGRect r = (anchor == mv) ? mv.bounds : [anchor convertRect:anchor.bounds toView:mv];
-    if (CGRectIsEmpty(r)) r = mv.bounds;
+    if (VNRectEmpty(r)) r = mv.bounds;
     CGSize sz = [badge sizeThatFits:CGSizeMake(120.0, 24.0)];
-    CGFloat w = ceil(sz.width) + 10.0;
-    CGFloat h = ceil(sz.height) + 2.0;
-    CGFloat x = CGRectGetMaxX(r) - w - 6.0;
-    CGFloat y = CGRectGetMinY(r) + 6.0;
+    CGFloat w = sz.width + 10.0;
+    CGFloat h = sz.height + 2.0;
+    CGFloat x = r.origin.x + r.size.width - w - 6.0;
+    CGFloat y = r.origin.y + 6.0;
     if (x < 2.0) x = 2.0;
     if (y < 2.0) y = 2.0;
     badge.frame = CGRectMake(x, y, w, h);
