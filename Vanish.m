@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v3
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v4
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -10,11 +10,18 @@
 //                        ('지금 → 카톡이벤트' 탭이 빈 화면이 되던 원인)
 //                        ThreadAdLoader 맹글 이름 오타 수정(17자 → 14자)
 //                        비즈보드 셀(채팅 목록 상단 자리) 접기
+//                  · v4: BrandChip 훅 2개 제외('지금 → 카톡이벤트' 페이지 로딩 오류),
+//                        더보기 탭 중간 광고 컨테이너(LocalBizboardUIView/NativeADUIView)
+//                        · BizBoardTemplate 접기(중간 공백), 시작 시 무거운 훅/로그는
+//                        메인큐로 미뤄 스플래시 지연 완화
 //  2) 삭제된 메시지 보기 : GRDB.framework(및 앱 본문)의 sqlite3_* GOT 엔트리를
 //                  Mach-O 심볼 포인터 리바인딩(fishhook 방식 자체 구현)으로 바꿔,
 //                  삭제 비트(0x4000) 필터를 SQL 단계에서 무력화하고 type 컬럼을
 //                  원래 메시지 타입으로 투영(projection)한다.
 //                  · 근거: reports/vanish_26.11.0_v2_root_cause.md
+//                  · v4: type IN/=/NOT IN 비교식에도 마스크(SQL 읽기 투영),
+//                        삭제된 순수 텍스트 메시지 'message' 컬럼 앞에 "[삭제됨] " 표시
+//                        (sqlite3_column_text/bytes 리바인딩, 기본 ON · vanish.deleted.badge)
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -24,6 +31,7 @@
 #import <objc/runtime.h>
 
 #include <ctype.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +47,7 @@ static NSString *const kKeyShakeMenu   = @"vanish.shake.enabled";
 static NSString *const kKeyHaptics     = @"vanish.shake.haptics";
 static NSString *const kKeySetupDone   = @"vanish.setup.done";
 static NSString *const kKeyProjection  = @"vanish.deleted.projection";
+static NSString *const kKeyBadge       = @"vanish.deleted.badge";
 
 static BOOL VNIsKakaoTalk(void) {
     NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
@@ -77,14 +86,7 @@ static BOOL VNHookNoop(NSString *className, SEL sel, BOOL returnsBool) {
     return YES;
 }
 
-static NSMutableArray<NSString *> *VNHookedLog(void) {
-    static NSMutableArray *log;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ log = [NSMutableArray array]; });
-    return log;
-}
-
-static void VNHideAds(void) {
+static int VNHideAds(void) {
     // (a) SDK 로더: 요청 자체를 막는다(트래킹/과금 요청 없음).
     //     ※ 항목 = @[클래스, 셀렉터, @"B"(BOOL 반환) 또는 @"v"(void)]
     //     ※ BizBoardProvider -loadWithUserObject:contentObject:duplicateKey: /
@@ -99,7 +101,9 @@ static void VNHideAds(void) {
         @[@"_TtC7AdFitPM22AdFitQuickViewAdLoader", @"loadAdWithKeyword:regionId:",             @"v"],
         @[@"_TtC7AdFitPM11NasAdLoader",            @"loadAd",                                  @"v"],
         @[@"_TtC7AdFitPM14ThreadAdLoader",         @"loadAd",                                  @"v"],
-        @[@"_TtC7AdFitPM17BrandChipAdLoader",      @"loadAd",                                  @"v"],
+        // · v4: _TtC7AdFitPM17BrandChipAdLoader -loadAd 훅은 뺐다.
+        //   브랜드칩 로더를 막으면 '지금 → 카톡이벤트' 페이지가 기본 폴백 로딩에 실패해
+        //   "알 수 없는 오류로 페이지를 로딩할 수 없습니다." 가 뜬다.
         @[@"_TtC7AdFitPM18AdFitFocusAdLoader",     @"loadAd",                                  @"v"],
         @[@"_TtC7AdFitPM17AdFitBannerAdView",      @"loadAd",                                  @"v"],
         @[@"_TtC7AdFitPM23AdFitGlobalBannerAdView", @"loadAd",                                 @"v"],
@@ -130,21 +134,21 @@ static void VNHideAds(void) {
         // 전역 배너 / 기타 탭
         @[@"_TtC9KakaoTalk21GlobalBizboardManager",                  @"adViewDidReceiveAd:", @"v"],
         @[@"_TtC16ShortFormTabDataP33_3084A0625F7B2C07971A8A4421FE874E17ShortFormADLoader", @"shortFormNativeAdLoaderDidReceiveAd:", @"v"],
-        @[@"_TtC11TalkAppBaseP33_65BFABE6C24503B800EA911456D182DF27BrandChipADLoaderSDKWrapper", @"brandChipAdLoaderDidReceiveAd:", @"v"],
+        // · v4: BrandChipADLoaderSDKWrapper -brandChipAdLoaderDidReceiveAd: 훅도 뺐다.
+        //   (위 BrandChipAdLoader 훅과 한 쌍 — 수신 콜백을 막으면 로더가 끝나지 않아
+        //    카톡이벤트 페이지가 오류로 떨어진다.)
         @[@"_TtC10PlusFriend24PlusFriendDataController",             @"nativeAdLoaderDidReceiveAds:", @"v"],
         @[@"_TtC9VoiceTalk17VTNativeAdManager",                      @"nativeAdLoaderDidReceiveAd:", @"v"],
         @[@"_TtC9VoiceTalk8VTAdView",                                @"adViewDidReceiveAd:", @"v"],
     ];
 
+    int hooked = 0;
     for (NSArray *hook in [loaderHooks arrayByAddingObjectsFromArray:appHooks]) {
         BOOL isBool = [hook[2] isEqualToString:@"B"];
-        if (VNHookNoop(hook[0], NSSelectorFromString(hook[1]), isBool)) {
-            [VNHookedLog() addObject:[NSString stringWithFormat:@"%@ -%@", hook[0], hook[1]]];
-        }
+        if (VNHookNoop(hook[0], NSSelectorFromString(hook[1]), isBool)) hooked++;
     }
-    NSLog(@"[Vanish] ads hidden — hooks: %lu (%lu loader / %lu app)",
-          (unsigned long)VNHookedLog().count,
-          (unsigned long)loaderHooks.count, (unsigned long)appHooks.count);
+    // (v4) 시작 경로에서는 로그를 찍지 않는다 — 요약은 메인큐로 미뤄 한 번만.
+    return hooked;
 }
 
 #pragma mark - 1-b) 광고 뷰·비즈보드 셀 접기 (채팅 목록 상단 여백)
@@ -260,19 +264,67 @@ static void VNAdViewDidMoveToSuperview(id self, SEL _cmd) {
     }
 }
 
-static void VNCollapseAdViews(void) {
-    // 광고 뷰 자체(배너·비즈보드)
+static void VNCollapseForce(UIView *v) {
+    if (!v) return;
+    v.hidden = YES;
+    v.alpha = 0.0;
+    if (!objc_getAssociatedObject(v, &kVBizCollapsedKey)) {
+        objc_setAssociatedObject(v, &kVBizCollapsedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSLayoutConstraint *c = [v.heightAnchor constraintEqualToConstant:0];
+        c.priority = 999.0;
+        c.active = YES;
+    }
+}
+
+// (v4) 더보기 탭 중간 광고 컨테이너(LocalBizboardUIView / NativeADUIView) 전용.
+// SwiftUI representable 로 들어가는 UIView 라서 hidden/alpha 만으로는 자리가 안 줄고,
+// 크기 측정(intrinsicContentSize / sizeThatFits:)과 높이 제약까지 0 으로 만들어야
+// 중간 공백이 사라진다.
+static void VNAdContainerLayout(id self, SEL _cmd) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    VNCollapseForce((UIView *)self);
+}
+
+static void VNAdContainerMoved(id self, SEL _cmd) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    VNCollapseForce((UIView *)self);
+}
+
+static CGSize VNZeroIntrinsicSize(id self, SEL _cmd) { return CGSizeZero; }
+static CGSize VNZeroSizeThatFits(id self, SEL _cmd, CGSize size) { return CGSizeZero; }
+
+// (v4) constructor 에서 가볍게 거는 훅 — 광고 뷰 자체 + 더보기 탭 광고 컨테이너.
+// NSClassFromString + method_setImplementation 몇 개뿐이라 스플래시에 부담이 없다.
+static void VNHookAdViewClasses(void) {
     NSArray *viewNames = @[
         @"_TtC7AdFitPM23AdFitGlobalBannerAdView",
         @"_TtC7AdFitPM17AdFitBannerAdView",
         @"_TtC7AdFitPM14BizBoardAdView",
+        @"_TtC7AdFitPM16BizBoardTemplate",        // 더보기 지역 비즈보드(LocalBizboardUIView 내부)
     ];
     for (NSString *name in viewNames) {
         Class cls = NSClassFromString(name);
         if (cls) VNHookMethod(cls, @selector(didMoveToSuperview), (IMP)VNAdViewDidMoveToSuperview);
     }
-    // 비즈보드 셀 — 채팅 목록/친구 목록 위쪽에 남는 "빈 자리"의 주인.
-    // 셀 선택자 layoutSubviews / didMoveToSuperview 는 광고 뷰를 품고 있을 때만 접는다.
+    NSArray *containerNames = @[
+        @"_TtC7MoreTab19LocalBizboardUIView",
+        @"_TtC7MoreTab14NativeADUIView",
+    ];
+    for (NSString *name in containerNames) {
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+        VNHookMethod(cls, @selector(layoutSubviews), (IMP)VNAdContainerLayout);
+        VNHookMethod(cls, @selector(didMoveToSuperview), (IMP)VNAdContainerMoved);
+        VNHookMethod(cls, @selector(intrinsicContentSize), (IMP)VNZeroIntrinsicSize);
+        VNHookMethod(cls, @selector(sizeThatFits:), (IMP)VNZeroSizeThatFits);
+    }
+}
+
+// (v4) 메인큐로 미뤄 부르는 비즈보드 셀 접기 훅 — 채팅 목록/친구 목록 위쪽에 남는 "빈 자리"의 주인.
+// 셀 선택자 layoutSubviews / didMoveToSuperview 는 광고 뷰를 품고 있을 때만 접는다.
+static void VNCollapseAdViews(void) {
     NSArray *cellNames = @[
         @"_TtC11TalkAppBase23ChatsGlobalBizboardCell",
         @"_TtC11TalkAppBase22BizboardCollectionCell",
@@ -295,8 +347,7 @@ static void VNCollapseAdViews(void) {
         }
         hooked++;
     }
-    NSLog(@"[Vanish] ad views/cells collapsed — views %lu / cells %d",
-          (unsigned long)viewNames.count, hooked);
+    NSLog(@"[Vanish] bizboard cells collapsed — %d hooked", hooked);
 }
 
 #pragma mark - 2) 삭제된 메시지 읽기 투영 (SQLite GOT 리바인딩)
@@ -319,16 +370,26 @@ typedef struct {
     long long (*column_int64)(sqlite3_stmt *, int);
     const char *(*sql)(sqlite3_stmt *);
     const char *(*column_name)(sqlite3_stmt *, int);
+    const char *(*column_text)(sqlite3_stmt *, int);
+    int (*column_bytes)(sqlite3_stmt *, int);
+    int (*column_count)(sqlite3_stmt *);
 } vn_lane;
 
 static vn_lane vnLaneGRDB;
 static vn_lane vnLaneMain;
 
 static BOOL vnProjectionEnabled = YES;
+static BOOL vnBadgeEnabled = YES;      // (v4) vanish.deleted.badge — 삭제된 텍스트 메시지 앞에 "[삭제됨] "
 static int vnPrepareRewrites = 0;
 static int vnPrepareLogs = 0;
 static int vnColumnMasked = 0;
 static int vnBindNeutralized = 0;
+static int vnTypePredicateRewrites = 0;
+static int vnTypePredicateLogs = 0;
+static int vnBadgeApplied = 0;
+static int vnReboundSlots = 0;
+static BOOL vnLaneGRDBReady = NO;
+static BOOL vnLaneMainReady = NO;
 
 static int vn_lc(int c) { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; }
 
@@ -371,11 +432,15 @@ static BOOL vn_sql_is_select(const char *s, size_t n) {
 }
 
 // 메시지 테이블을 읽는 SELECT 인지 (SELECT/WITH 로 시작 + 본문에 message 테이블)
-static BOOL vn_sql_is_message_read(const char *sql) {
-    if (!sql) return NO;
-    size_t n = strlen(sql);
+static BOOL vn_sql_is_message_read_n(const char *sql, size_t n) {
+    if (!sql || n == 0) return NO;
     if (!vn_sql_is_select(sql, n)) return NO;
     return vn_has_ci(sql, n, "message");
+}
+
+static BOOL vn_sql_is_message_read(const char *sql) {
+    if (!sql) return NO;
+    return vn_sql_is_message_read_n(sql, strlen(sql));
 }
 
 #define VN_DELETED_MASK_TEXT "16384"
@@ -435,6 +500,243 @@ static char *vn_rewrite_delete_mask(const char *zSql, int nByte, int *outLen) {
     return out;
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// (v4) 삭제 메시지의 미디어 뷰어 진입 차단 원인: 갤러리/미디어 목록 조회의
+//      `type IN (2, 3, 28, 27)` 같은 타입 목록 필터는 SQL WHERE 단계에서
+//      삭제 비트(0x4000) 붙은 행(type=16386/16387/…)을 제외한다.
+//      (칼럼 읽기 마스크는 SELECT 결과 값에만 적용되어 WHERE 평가에는 소용없다.)
+//      그래서 메시지 SELECT 안의 type 비교식에도 0x4000 제거 마스크를 씌운다.
+//        type IN (2, 3, 28, 27)   →  (type & 16383) IN (2, 3, 28, 27)
+//        type = 2                 →  (type & 16383) = 2
+//        "Message"."type" IN (…)  →  ("Message"."type" & 16383) IN (…)
+//   · 식별자 경계(type2, subtype, feedType …)·문자열 리터럴·주석은 건드리지 않는다.
+//   · IN 목록에 16384 이상 숫자나 서브쿼리/식별자가 있으면 건드리지 않는다
+//     (삭제 행만 골라내는 식을 망가뜨리지 않기 위해).
+//   · = / == 뒤 값이 16384 이상 숫자면 건드리지 않는다.
+// 반환: malloc 한 새 문자열(호출자가 free). 바뀐 게 없으면 NULL.
+static BOOL vn_type_in_list_ok(const char *s, size_t n, size_t pos) {
+    // pos = '(' 위치. 목록이 단순 리터럴(?, 16384 미만 숫자, null, 문자열)뿐이면 YES.
+    size_t k = pos + 1;
+    int depth = 1;
+    size_t limit = (k + 400 < n) ? k + 400 : n;
+    while (k < limit && depth > 0) {
+        char c = s[k];
+        if (c == '\'') {
+            k++;
+            while (k < n) {
+                if (s[k] == '\'') {
+                    if (k + 1 < n && s[k + 1] == '\'') { k += 2; continue; }
+                    k++;
+                    break;
+                }
+                k++;
+            }
+            continue;
+        }
+        if (c == '(') { depth++; k++; continue; }
+        if (c == ')') { depth--; k++; continue; }
+        if (c == '?') { k++; continue; }
+        if (c >= '0' && c <= '9') {
+            size_t d0 = k;
+            long long v = 0;
+            while (k < n && s[k] >= '0' && s[k] <= '9' && v < 1000000000LL) {
+                v = v * 10 + (s[k] - '0');
+                k++;
+            }
+            if (k - d0 > 9 || v >= 0x4000) return NO;
+            continue;
+        }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            size_t st = k;
+            while (k < n) {
+                char d = s[k];
+                if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') ||
+                    (d >= '0' && d <= '9') || d == '_' || d == '$') k++;
+                else break;
+            }
+            if (k - st == 4 && vn_lc((unsigned char)s[st]) == 'n' && vn_lc((unsigned char)s[st + 1]) == 'u' &&
+                vn_lc((unsigned char)s[st + 2]) == 'l' && vn_lc((unsigned char)s[st + 3]) == 'l') continue;
+            return NO;   // 서브쿼리(select)·식별자 → 식을 보존
+        }
+        if (c == '-' && k + 1 < n && s[k + 1] >= '0' && s[k + 1] <= '9') return NO;
+        k++;
+    }
+    return (depth == 0) ? YES : NO;
+}
+
+static char *vn_rewrite_type_predicates(const char *zSql, int nByte, int *outLen) {
+    if (!zSql) return NULL;
+    size_t n = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
+    if (n == 0 || n > (1u << 20)) return NULL;
+    if (!vn_sql_is_select(zSql, n)) return NULL;   // SELECT/WITH 에서만
+
+    size_t ins[64], closeAt[64];
+    int count = 0;
+    size_t i = 0;
+    while (i < n && count < 64) {
+        char c = zSql[i];
+        if (c == '\'') {                          // 문자열 리터럴 건너뛰기
+            i++;
+            while (i < n) {
+                if (zSql[i] == '\'') {
+                    if (i + 1 < n && zSql[i + 1] == '\'') { i += 2; continue; }
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '-' && i + 1 < n && zSql[i + 1] == '-') {   // -- 주석
+            while (i < n && zSql[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && zSql[i + 1] == '*') {   // /* */ 주석
+            i += 2;
+            while (i + 1 < n && !(zSql[i] == '*' && zSql[i + 1] == '/')) i++;
+            i = (i + 1 < n) ? i + 2 : n;
+            continue;
+        }
+        size_t ts = 0, te = 0;
+        if (c == '"' || c == '`' || c == '[') {              // 따옴표 식별자 "type" `type` [type]
+            char qc = (c == '[') ? ']' : c;
+            size_t k = i + 1;
+            while (k < n && zSql[k] != qc) k++;
+            if (k < n && (k - (i + 1)) == 4 &&
+                vn_lc((unsigned char)zSql[i + 1]) == 't' && vn_lc((unsigned char)zSql[i + 2]) == 'y' &&
+                vn_lc((unsigned char)zSql[i + 3]) == 'p' && vn_lc((unsigned char)zSql[i + 4]) == 'e') {
+                ts = i; te = k + 1;
+            } else {
+                i = (k < n) ? k + 1 : n;
+                continue;
+            }
+        } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            if (i > 0) {
+                unsigned char p = (unsigned char)zSql[i - 1];
+                if (isalnum(p) || p == '_' || p == '$') { i++; continue; }
+            }
+            size_t k = i;
+            while (k < n) {
+                char d = zSql[k];
+                if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') ||
+                    (d >= '0' && d <= '9') || d == '_' || d == '$') k++;
+                else break;
+            }
+            ts = i; te = k;
+            if (te - ts != 4 || vn_lc((unsigned char)zSql[ts]) != 't' ||
+                vn_lc((unsigned char)zSql[ts + 1]) != 'y' ||
+                vn_lc((unsigned char)zSql[ts + 2]) != 'p' ||
+                vn_lc((unsigned char)zSql[ts + 3]) != 'e') {
+                i = te;
+                continue;
+            }
+        } else {
+            i++;
+            continue;
+        }
+
+        // 연산자: IN / NOT IN / = / ==
+        size_t j = te;
+        while (j < n && isspace((unsigned char)zSql[j])) j++;
+        BOOL ok = NO;
+        if (j + 1 < n && vn_lc((unsigned char)zSql[j]) == 'i' && vn_lc((unsigned char)zSql[j + 1]) == 'n') {
+            size_t k = j + 2;
+            if (k >= n || !(isalnum((unsigned char)zSql[k]) || zSql[k] == '_')) {
+                while (k < n && isspace((unsigned char)zSql[k])) k++;
+                if (k < n && zSql[k] == '(' && vn_type_in_list_ok(zSql, n, k)) ok = YES;
+            }
+        } else if (j + 3 < n && vn_lc((unsigned char)zSql[j]) == 'n' && vn_lc((unsigned char)zSql[j + 1]) == 'o' &&
+                   vn_lc((unsigned char)zSql[j + 2]) == 't' && isspace((unsigned char)zSql[j + 3])) {
+            size_t k = j + 3;
+            while (k < n && isspace((unsigned char)zSql[k])) k++;
+            if (k + 1 < n && vn_lc((unsigned char)zSql[k]) == 'i' && vn_lc((unsigned char)zSql[k + 1]) == 'n' &&
+                (k + 2 >= n || !(isalnum((unsigned char)zSql[k + 2]) || zSql[k + 2] == '_'))) {
+                size_t m = k + 2;
+                while (m < n && isspace((unsigned char)zSql[m])) m++;
+                if (m < n && zSql[m] == '(' && vn_type_in_list_ok(zSql, n, m)) ok = YES;
+            }
+        } else if (j < n && zSql[j] == '=') {
+            size_t k = j + 1;
+            if (k < n && zSql[k] == '=') k++;
+            while (k < n && isspace((unsigned char)zSql[k])) k++;
+            if (k < n && zSql[k] == '?') {
+                ok = YES;
+            } else if (k < n && zSql[k] >= '0' && zSql[k] <= '9') {
+                size_t d0 = k;
+                long long v = 0;
+                while (k < n && zSql[k] >= '0' && zSql[k] <= '9' && v < 1000000000LL) {
+                    v = v * 10 + (zSql[k] - '0');
+                    k++;
+                }
+                if (k - d0 <= 9 && v < 0x4000) ok = YES;   // 삭제 값 직접 조회는 보존
+            }
+        }
+        if (!ok) { i = te; continue; }
+
+        // 한정자("Message".type / m.type)가 있으면 그 앞부터 감싼다.
+        size_t wrapStart = ts, back = ts;
+        while (back > 0) {
+            size_t q = back;
+            while (q > 0 && isspace((unsigned char)zSql[q - 1])) q--;
+            if (q == 0 || zSql[q - 1] != '.') break;
+            q--;
+            while (q > 0 && isspace((unsigned char)zSql[q - 1])) q--;
+            size_t e = q;
+            if (e == 0) break;
+            char last = zSql[e - 1];
+            if (last == '"' || last == '`') {
+                char qc = last;
+                e--;
+                while (e > 0 && zSql[e - 1] != qc) e--;
+                if (e > 0) e--;
+            } else if (last == ']') {
+                while (e > 0 && zSql[e - 1] != '[') e--;
+                if (e > 0) e--;
+            } else {
+                while (e > 0) {
+                    char d = zSql[e - 1];
+                    if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z') ||
+                        (d >= '0' && d <= '9') || d == '_' || d == '$') e--;
+                    else break;
+                }
+            }
+            if (e == q) break;
+            wrapStart = e;
+            back = e;
+        }
+        if (count > 0 && wrapStart <= closeAt[count - 1]) { i = te; continue; }
+        ins[count] = wrapStart;
+        closeAt[count] = te;
+        count++;
+        i = te;
+    }
+    if (count == 0) return NULL;
+
+    size_t newLen = n + (size_t)count * 10;   // "(" + " & 16383)"
+    char *out = (char *)malloc(newLen + 1);
+    if (!out) return NULL;
+    size_t src = 0, dst = 0;
+    for (int k = 0; k < count; k++) {
+        size_t a = ins[k], b = closeAt[k];
+        size_t chunk = a - src;
+        memcpy(out + dst, zSql + src, chunk);
+        dst += chunk;
+        out[dst++] = '(';
+        chunk = b - a;
+        memcpy(out + dst, zSql + a, chunk);
+        dst += chunk;
+        memcpy(out + dst, " & 16383)", 9);
+        dst += 9;
+        src = b;
+    }
+    size_t rest = n - src;
+    memcpy(out + dst, zSql + src, rest);
+    dst += rest;
+    out[dst] = '\0';
+    if (outLen) *outLen = (int)dst;
+    return out;
+}
+
 // "type & ?" 형태로 마스크가 바인드되는 경우, 그 ? 의 파라미터 번호(1부터)를 돌려준다.
 static int vn_mask_param_index(const char *sql) {
     if (!sql) return 0;
@@ -480,7 +782,9 @@ static const char *vn_stmt_sql(vn_lane *L, sqlite3_stmt *stmt) {
 static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, int nByte,
                            unsigned int flags, sqlite3_stmt **ppStmt, const char **pzTail) {
     char *tmp = NULL;
+    char *tmpType = NULL;
     int newLen = 0;
+    int typeLen = 0;
     const char *use = zSql;
     int useLen = nByte;
 
@@ -497,11 +801,33 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
                 if (k < 6) NSLog(@"[Vanish][SQL] delete-filter neutralized: %.160s", tmp);
             }
         }
+        // (v4) 메시지 SELECT 의 type 목록/등가 필터에도 삭제 비트 제거 마스크 적용
+        //      (갤러리·미디어 목록 조회가 삭제된 사진/동영상을 빼고 돌아가던 문제)
+        {
+            size_t un = (useLen >= 0) ? (size_t)useLen : strlen(use);
+            if (un > 0 && un < (1u << 20) && vn_sql_is_message_read_n(use, un) &&
+                vn_has_ci(use, un, "type")) {
+                tmpType = vn_rewrite_type_predicates(use, useLen, &typeLen);
+                if (tmpType) {
+                    use = tmpType;
+                    useLen = typeLen;
+                    int k = __atomic_fetch_add(&vnTypePredicateRewrites, 1, __ATOMIC_RELAXED);
+                    if (k < 6) NSLog(@"[Vanish][SQL] type-list filter neutralized: %.200s", tmpType);
+                }
+            }
+        }
         // 진단: 메시지 SELECT 에 type & 가 있는데 우리 패턴과 달랐던 경우
         if (!tmp && n > 0 && n < (1u << 20) && __atomic_load_n(&vnPrepareLogs, __ATOMIC_RELAXED) < 4 &&
             vn_has_ci(zSql, n, "type &") && vn_sql_is_message_read(zSql)) {
             __atomic_fetch_add(&vnPrepareLogs, 1, __ATOMIC_RELAXED);
             NSLog(@"[Vanish][SQL] unrewritten type-filter: %.200s", zSql);
+        }
+        // 진단: type 목록 필터가 남은 채로 prepare 되는 메시지 SELECT (v4 확인용)
+        if (!tmpType && n > 0 && n < (1u << 20) &&
+            __atomic_load_n(&vnTypePredicateLogs, __ATOMIC_RELAXED) < 4 &&
+            vn_has_ci(zSql, n, "type in") && vn_sql_is_message_read(zSql)) {
+            __atomic_fetch_add(&vnTypePredicateLogs, 1, __ATOMIC_RELAXED);
+            NSLog(@"[Vanish][SQL] unrewritten type-list: %.200s", zSql);
         }
     }
 
@@ -516,14 +842,15 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
         rc = L->prepare_v3(db, use, useLen, flags, ppStmt, pzTail);
     }
 
-    if (tmp) {
+    if (tmp || tmpType) {
         // pzTail 은 호출자가 준 원본 버퍼를 가리켜야 한다(우리 버퍼는 곧 해제된다).
         if (pzTail && *pzTail) {
             size_t origLen = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
             *pzTail = zSql + origLen;
         }
-        free(tmp);
     }
+    if (tmp) free(tmp);
+    if (tmpType) free(tmpType);
     return rc;
 }
 
@@ -559,6 +886,122 @@ static long long vn_column_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
     return base;
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// (v4) 삭제된 메시지 채팅창 구분 표시 — 텍스트 말풍선 앞에 "[삭제됨] "
+//   · 대상을 엄격히 좁힌다:
+//       (1) 설정 토글 vanish.deleted.badge (기본 ON)
+//       (2) sqlite3_sql(stmt) 이 Message(또는 OpenChatMessage) SELECT
+//       (3) 지금 읽는 컬럼 이름이 "message"
+//       (4) 같은 행의 같은 Stmt 에서 "type" 컬럼을 찾아 ‘원본(마스킹 전)’ 값을
+//           sqlite3_column_int64 로 읽어 (type & 0x4000) != 0 && (type & 0x3fff) == 1
+//           즉 ‘삭제된 순수 텍스트 메시지’ 일 때만
+//       (5) 본문이 비어있지 않고, 앞 공백을 뺀 첫 글자가 '{' (JSON payload)가 아닐 때
+//   · 버퍼 수명: 스레드 로컬 링버퍼(8칸, 필요시 realloc). sqlite3_column_text 가 돌려주는
+//     포인터는 다음 step/reset/finalize 까지 유효하므로 그보다 짧게만 살아도 되고,
+//     같은 스레드에서 연달아 읽어도 앞 포인터가 덮이지 않게 링으로 돌린다.
+//   · sqlite3_column_bytes 도 같이 훅해서 같은 조건이면 ‘접두사 바이트 수’를 더해 돌려준다
+//     (길이를 column_bytes 로 얻는 호출자가 잘린 문자열을 만들지 않도록).
+#define VN_BADGE_PREFIX     "[삭제됨] "
+#define VN_BADGE_PREFIX_LEN 12
+#define VN_BADGE_RING       8
+#define VN_BADGE_MAX_BYTES  (1u << 20)
+
+static __thread char   *vnBadgeBuf[VN_BADGE_RING];
+static __thread size_t  vnBadgeCap[VN_BADGE_RING];
+static __thread int     vnBadgeNext = 0;
+
+static __thread sqlite3_stmt *vnTypeStmt = NULL;
+static __thread const char   *vnTypeSql = NULL;
+static __thread int           vnTypeIdx = -1;
+
+static BOOL vn_colname_is(const char *name, const char *want) {
+    if (!name || !want) return NO;
+    size_t i = 0;
+    for (; name[i] && want[i]; i++) {
+        if (vn_lc((unsigned char)name[i]) != vn_lc((unsigned char)want[i])) return NO;
+    }
+    return name[i] == 0 && want[i] == 0;
+}
+
+// 같은 행의 "type" 컬럼 인덱스 — stmt 별 1개 캐시 (세션 스레드마다 마지막 stmt 하나만)
+static int vn_type_column(vn_lane *L, sqlite3_stmt *stmt) {
+    if (!L->column_count || !L->column_name) return -1;
+    const char *sql = vn_stmt_sql(L, stmt);
+    if (stmt == vnTypeStmt && sql == vnTypeSql && vnTypeIdx >= 0) {
+        if (vn_colname_is(L->column_name(stmt, vnTypeIdx), "type")) return vnTypeIdx;
+    }
+    int count = L->column_count(stmt);
+    int found = -1;
+    for (int k = 0; k < count && k < 256; k++) {
+        if (vn_colname_is(L->column_name(stmt, k), "type")) { found = k; break; }
+    }
+    vnTypeStmt = stmt; vnTypeSql = sql; vnTypeIdx = found;
+    return found;
+}
+
+static BOOL vn_badge_applicable(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
+    if (!vnProjectionEnabled || !vnBadgeEnabled || !L || !stmt) return NO;
+    if (!L->column_name || !L->column_int64 || !L->column_text) return NO;
+    if (!vn_colname_is(L->column_name(stmt, iCol), "message")) return NO;
+    const char *sql = vn_stmt_sql(L, stmt);
+    if (!sql || !vn_sql_is_message_read(sql)) return NO;
+    int ti = vn_type_column(L, stmt);
+    if (ti < 0 || ti == iCol) return NO;
+    long long t = L->column_int64(stmt, ti);        // 원본(0x4000 마스킹 전) 값
+    if ((t & 0x4000LL) == 0) return NO;             // 삭제 비트 없음
+    if ((t & 0x3fffLL) != 1) return NO;             // 순수 텍스트 메시지만
+    return YES;
+}
+
+static BOOL vn_badge_text_ok(const char *txt, int len) {
+    if (!txt || len <= 0) return NO;
+    if ((size_t)len > VN_BADGE_MAX_BYTES) return NO;
+    int p = 0;
+    while (p < len && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\n' || txt[p] == '\r')) p++;
+    if (p >= len) return NO;
+    if (txt[p] == '{') return NO;                   // JSON payload 는 건드리지 않는다
+    return YES;
+}
+
+static char *vn_badge_wrap(const char *txt, int len, int *outLen) {
+    int slot = vnBadgeNext;
+    vnBadgeNext = (vnBadgeNext + 1) % VN_BADGE_RING;
+    size_t need = (size_t)len + VN_BADGE_PREFIX_LEN + 1;
+    if (vnBadgeCap[slot] < need) {
+        char *nb = (char *)realloc(vnBadgeBuf[slot], need);
+        if (!nb) return NULL;
+        vnBadgeBuf[slot] = nb;
+        vnBadgeCap[slot] = need;
+    }
+    memcpy(vnBadgeBuf[slot], VN_BADGE_PREFIX, VN_BADGE_PREFIX_LEN);
+    memcpy(vnBadgeBuf[slot] + VN_BADGE_PREFIX_LEN, txt, (size_t)len);
+    vnBadgeBuf[slot][VN_BADGE_PREFIX_LEN + len] = '\0';
+    if (outLen) *outLen = VN_BADGE_PREFIX_LEN + len;
+    return vnBadgeBuf[slot];
+}
+
+static const char *vn_column_text_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
+    if (!L->column_text) return NULL;
+    const char *txt = L->column_text(stmt, iCol);
+    if (!txt || !vn_badge_applicable(L, stmt, iCol)) return txt;
+    int len = L->column_bytes ? L->column_bytes(stmt, iCol) : (int)strlen(txt);
+    if (!vn_badge_text_ok(txt, len)) return txt;
+    int outLen = 0;
+    char *wrapped = vn_badge_wrap(txt, len, &outLen);
+    if (!wrapped) return txt;
+    int k = __atomic_fetch_add(&vnBadgeApplied, 1, __ATOMIC_RELAXED);
+    if (k < 6) NSLog(@"[Vanish][SQL] deleted badge applied (col %d, len %d)", iCol, len);
+    return wrapped;
+}
+
+static int vn_column_bytes_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
+    int bytes = L->column_bytes ? L->column_bytes(stmt, iCol) : 0;
+    if (!vn_badge_applicable(L, stmt, iCol) || !L->column_text) return bytes;
+    const char *txt = L->column_text(stmt, iCol);
+    if (!vn_badge_text_ok(txt, bytes)) return bytes;
+    return bytes + VN_BADGE_PREFIX_LEN;
+}
+
 // 라이브러리(lane)별 훅 함수 — GOT 슬롯마다 서로 다른 원본을 불러야 하므로 2벌을 만든다.
 #define VN_LANE_HOOKS(tag, lane)                                                                   \
 static int vn_##tag##_prepare(sqlite3 *db, const char *z, int n, sqlite3_stmt **pp,               \
@@ -578,6 +1021,12 @@ static int vn_##tag##_bind_int64(sqlite3_stmt *st, int i, long long v) {        
 }                                                                                                  \
 static long long vn_##tag##_column_int64(sqlite3_stmt *st, int i) {                                \
     return vn_column_impl(&lane, st, i);                                                           \
+}                                                                                                  \
+static const char *vn_##tag##_column_text(sqlite3_stmt *st, int i) {                               \
+    return vn_column_text_impl(&lane, st, i);                                                      \
+}                                                                                                  \
+static int vn_##tag##_column_bytes(sqlite3_stmt *st, int i) {                                      \
+    return vn_column_bytes_impl(&lane, st, i);                                                     \
 }
 
 VN_LANE_HOOKS(grdb, vnLaneGRDB)
@@ -599,6 +1048,21 @@ static const char *vn_base_name(const char *path) {
     if (!path) return "";
     const char *slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
+}
+
+static BOOL vn_ends_with(const char *s, const char *suffix) {
+    if (!s || !suffix) return NO;
+    size_t a = strlen(s), b = strlen(suffix);
+    return a >= b && memcmp(s + a - b, suffix, b) == 0;
+}
+
+// GRDBSQLCipher.framework 은 SQLCipher.framework 를 재수출하는 래퍼라서
+// dladdr 로 보이는 라이브러리 이름은 "SQLCipher" 다. 둘 다 같은 것으로 친다.
+static BOOL vn_libname_matches(const char *dliFname, const char *baseName) {
+    const char *bn = vn_base_name(dliFname);
+    if (strcmp(bn, baseName) == 0) return YES;
+    if (strcmp(baseName, "GRDBSQLCipher") == 0 && strcmp(bn, "SQLCipher") == 0) return YES;
+    return NO;
 }
 
 // 슬롯 값이 (a) 라이브러리에서 dlsym 한 주소와 같거나 (b) dladdr 로 보면 그 라이브러리의
@@ -649,54 +1113,59 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
 
             uintptr_t start = (uintptr_t)base + ((uintptr_t)sec->addr - textVmaddr);
             size_t count = (size_t)(sec->size / 8);
-            BOOL didProtect = NO;
             vm_size_t pageSize = vm_page_size;
             vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
             vm_address_t pgEnd = ((vm_address_t)start + (vm_address_t)sec->size + pageSize - 1) &
                                  ~((vm_address_t)pageSize - 1);
-            for (size_t k = 0; k < count; k++) {
-                uintptr_t *slot = (uintptr_t *)(start + k * 8);
-                uintptr_t cur = 0;
-                memcpy(&cur, slot, sizeof(cur));
-                if (cur == 0) continue;
 
-                BOOL hit = NO;
+            // 1차: 주소 비교만으로 슬롯 찾기 (dladdr 호출 없음 → 시작 경로에서 빠르다)
+            size_t hitIdx[64];
+            int hits = 0;
+            for (size_t k = 0; k < count && hits < 64; k++) {
+                uintptr_t cur = 0;
+                memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
+                if (cur == 0) continue;
                 if (realHint && (cur == (uintptr_t)realHint ||
                                  (cur & 0x0000FFFFFFFFFFFFULL) == realMasked)) {
-                    hit = YES;
+                    hitIdx[hits++] = k;
                 }
-                if (!hit && baseName && baseName[0]) {
+            }
+            // 2차(주소가 빗나갔을 때만): dladdr 로 그 라이브러리의 같은 이름 심볼인지 확인
+            if (hits == 0 && baseName && baseName[0]) {
+                for (size_t k = 0; k < count && hits < 64; k++) {
+                    uintptr_t cur = 0;
+                    memcpy(&cur, (const void *)(start + k * 8), sizeof(cur));
+                    if (cur == 0) continue;
                     Dl_info info;
                     if (dladdr((const void *)cur, &info) && info.dli_sname &&
                         strcmp(info.dli_sname, symName) == 0 && info.dli_fname &&
-                        strcmp(vn_base_name(info.dli_fname), baseName) == 0) {
-                        hit = YES;
+                        vn_libname_matches(info.dli_fname, baseName)) {
+                        hitIdx[hits++] = k;
                     }
                 }
-                if (!hit) continue;
+            }
+            if (hits == 0) continue;
 
+            if (isConst) {
+                kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg),
+                                              FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (kr != KERN_SUCCESS) continue;   // 이 섹션만 건너뜀 (fail-open)
+            }
+            for (int h = 0; h < hits; h++) {
+                uintptr_t *slot = (uintptr_t *)(start + hitIdx[h] * 8);
+                uintptr_t cur = 0;
+                memcpy(&cur, slot, sizeof(cur));
                 if (realOut && *realOut == NULL) *realOut = (void *)cur;
-                if (isConst && !didProtect) {
-                    kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg),
-                                                  FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                    if (kr != KERN_SUCCESS) {
-                        NSLog(@"[Vanish][SQL] vm_protect fail %s/%s kr=%d", seg->segname, sname, kr);
-                        break;
-                    }
-                    didProtect = YES;
-                }
                 uintptr_t newv = (uintptr_t)replacement;
                 memcpy(slot, &newv, sizeof(newv));
                 rebound++;
             }
-            if (didProtect) {
+            if (isConst) {
                 vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg), FALSE, VM_PROT_READ);
             }
         }
     }
-    if (rebound > 0) {
-        NSLog(@"[Vanish][SQL] %s rebound %d slot(s) in %s", symName, rebound, baseName);
-    }
+    vnReboundSlots += rebound;
     return rebound;
 }
 
@@ -706,10 +1175,7 @@ static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
     L->libName = imagePath;
     // 이미 로드된 이미지의 핸들만 얻는다(새로 dlopen 하지 않는다).
     L->handle = dlopen(imagePath, RTLD_NOLOAD | RTLD_NOW);
-    if (!L->handle) {
-        NSLog(@"[Vanish][SQL] dlopen(NOLOAD) fail: %s", imagePath);
-        return NO;
-    }
+    if (!L->handle) return NO;   // 실패 진단은 메인큐 요약 로그에 남긴다
     L->prepare      = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
                       dlsym(L->handle, "sqlite3_prepare");
     L->prepare_v2   = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
@@ -722,15 +1188,17 @@ static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
                       dlsym(L->handle, "sqlite3_column_int64");
     L->sql          = (const char *(*)(sqlite3_stmt *))dlsym(L->handle, "sqlite3_sql");
     L->column_name  = (const char *(*)(sqlite3_stmt *, int))dlsym(L->handle, "sqlite3_column_name");
-    NSLog(@"[Vanish][SQL] lane %s — prepare_v3=%d bind_int64=%d column_int64=%d sql=%d colname=%d",
-          imagePath, L->prepare_v3 != NULL, L->bind_int64 != NULL, L->column_int64 != NULL,
-          L->sql != NULL, L->column_name != NULL);
+    // (v4) 삭제 메시지 [삭제됨] 표시용 — GRDBSQLCipher/SQLCipher 모두 구현 심볼을 내보낸다.
+    L->column_text  = (const char *(*)(sqlite3_stmt *, int))dlsym(L->handle, "sqlite3_column_text");
+    L->column_bytes = (int (*)(sqlite3_stmt *, int))dlsym(L->handle, "sqlite3_column_bytes");
+    L->column_count = (int (*)(sqlite3_stmt *))dlsym(L->handle, "sqlite3_column_count");
     return (L->prepare_v2 || L->prepare_v3) && L->column_int64 && L->sql && L->column_name;
 }
 
 static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
                            void *hookPrepare, void *hookV2, void *hookV3,
-                           void *hookBind, void *hookColumn) {
+                           void *hookBind, void *hookColumn,
+                           void *hookText, void *hookBytes) {
     if (!L || !mh) return;
     void *cap = NULL;
     if (L->prepare_v2) {
@@ -759,49 +1227,62 @@ static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
         vn_rebind_in_image(mh, "sqlite3_column_int64", hookColumn, (void *)L->column_int64, L->libName, &cap, 1);
         if (cap) L->column_int64 = (long long (*)(sqlite3_stmt *, int))cap;
     }
+    if (L->column_text) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_column_text", hookText, (void *)L->column_text, L->libName, &cap, 1);
+        if (cap) L->column_text = (const char *(*)(sqlite3_stmt *, int))cap;
+    }
+    if (L->column_bytes) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_column_bytes", hookBytes, (void *)L->column_bytes, L->libName, &cap, 1);
+        if (cap) L->column_bytes = (int (*)(sqlite3_stmt *, int))cap;
+    }
 }
 
+// (v4) 시작 최적화: 이미지 전체를 무겁게 훑지 않고
+//   · 이름 목록은 한 번만 훑어 GRDB.framework / GRDBSQLCipher / SQLCipher / 본문 바이너리만 기록하고
+//   · GOT 리바인딩은 호출자 이미지 2개(GRDB.framework/GRDB, 본문 바이너리)만 검사한다.
+//   · 시작 경로에서는 NSLog 를 찍지 않는다(요약은 메인큐에서 한 번).
 static void VNInstallSQLHooks(void) {
     uint32_t total = _dyld_image_count();
-    const char *pathGRDBSQLCipher = NULL;   // GRDB 가 쓰는 SQLite
+    const char *pathGRDBSQLCipher = NULL;   // GRDB 가 쓰는 SQLite (실제 구현은 SQLCipher 재수출)
     const char *pathSQLCipher = NULL;       // 앱 본문이 쓰는 SQLite
     const struct mach_header *hdrGRDB = NULL;
-    const struct mach_header *hdrMain = NULL;
+    const struct mach_header *hdrMain = (total > 0) ? _dyld_get_image_header(0) : NULL;
 
     for (uint32_t i = 0; i < total; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
-        const struct mach_header *h = _dyld_get_image_header(i);
-        if (strstr(name, "GRDBSQLCipher.framework")) {
+        if (vn_ends_with(name, "/GRDBSQLCipher.framework/GRDBSQLCipher")) {
             pathGRDBSQLCipher = name;
-        } else if (strstr(name, "/SQLCipher.framework/SQLCipher")) {
+        } else if (vn_ends_with(name, "/GRDB.framework/GRDB")) {
+            hdrGRDB = _dyld_get_image_header(i);
+        } else if (vn_ends_with(name, "/SQLCipher.framework/SQLCipher")) {
             pathSQLCipher = name;
-        } else if (strstr(name, "GRDB.framework/GRDB")) {
-            hdrGRDB = h;
-        } else if (i == 0) {
-            hdrMain = h;
         }
+        if (pathGRDBSQLCipher && pathSQLCipher && hdrGRDB) break;
     }
     if (!hdrMain) hdrMain = _dyld_get_image_header(0);
 
     BOOL okGRDB = (hdrGRDB && pathGRDBSQLCipher) ? vn_lane_load(&vnLaneGRDB, pathGRDBSQLCipher) : NO;
     BOOL okMain = pathSQLCipher ? vn_lane_load(&vnLaneMain, pathSQLCipher) : NO;
+    vnLaneGRDBReady = okGRDB;
+    vnLaneMainReady = okMain;
 
     if (okGRDB && hdrGRDB && hdrGRDB->magic == MH_MAGIC_64) {
         vn_lane_rebind(&vnLaneGRDB, (const struct mach_header_64 *)hdrGRDB,
                        (void *)vn_grdb_prepare, (void *)vn_grdb_prepare_v2,
                        (void *)vn_grdb_prepare_v3, (void *)vn_grdb_bind_int64,
-                       (void *)vn_grdb_column_int64);
+                       (void *)vn_grdb_column_int64,
+                       (void *)vn_grdb_column_text, (void *)vn_grdb_column_bytes);
     }
     if (okMain && hdrMain && hdrMain->magic == MH_MAGIC_64) {
         vn_lane_rebind(&vnLaneMain, (const struct mach_header_64 *)hdrMain,
                        (void *)vn_main_prepare, (void *)vn_main_prepare_v2,
                        (void *)vn_main_prepare_v3, (void *)vn_main_bind_int64,
-                       (void *)vn_main_column_int64);
+                       (void *)vn_main_column_int64,
+                       (void *)vn_main_column_text, (void *)vn_main_column_bytes);
     }
-    NSLog(@"[Vanish][SQL] projection %@ — GRDB %@ / main %@",
-          vnProjectionEnabled ? @"on" : @"off",
-          okGRDB ? @"hooked" : @"skipped", okMain ? @"hooked" : @"skipped");
 }
 
 #pragma mark - 3) 설정 화면
@@ -852,7 +1333,7 @@ static void VNInstallSQLHooks(void) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"광고 숨김과 삭제 메시지 보기는 앱을 완전히 종료했다가 다시 켜야 적용됩니다.";
+        return @"광고 숨김과 삭제 메시지 표시 설정은 앱을 완전히 종료했다가 다시 켜야 적용됩니다.";
     }
     if (section == 1) return @"카카오톡 화면 아무 곳에서나 기기를 흔들면 이 메뉴가 열립니다.";
     return nil;
@@ -860,7 +1341,7 @@ static void VNInstallSQLHooks(void) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 2;
+        case 0: return 3;
         case 1: return 2;
         default: return 2;
     }
@@ -888,13 +1369,21 @@ static void VNInstallSQLHooks(void) {
             sw.tag = 100;
             [sw addTarget:self action:@selector(adsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"삭제된 메시지 보기";
             cell.detailTextLabel.text = @"상대가 삭제한 텍스트·사진·동영상을 원문 그대로 표시";
             UISwitch *sw = [[UISwitch alloc] init];
             sw.on = VNBool(kKeyProjection, YES);
             sw.tag = 101;
             [sw addTarget:self action:@selector(projectionChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        } else {
+            cell.textLabel.text = @"삭제된 메시지 [삭제됨] 표시";
+            cell.detailTextLabel.text = @"상대가 삭제한 텍스트 메시지 앞에 [삭제됨] 표시";
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = VNBool(kKeyBadge, YES);
+            sw.tag = 102;
+            [sw addTarget:self action:@selector(badgeChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         }
     } else if (indexPath.section == 1) {
@@ -916,7 +1405,7 @@ static void VNInstallSQLHooks(void) {
     } else {
         cell.textLabel.text = (indexPath.row == 0) ? @"버전" : @"적용 중인 패치";
         cell.detailTextLabel.text = (indexPath.row == 0)
-            ? @"Vanish 0.3 (SQL 읽기 투영)"
+            ? @"Vanish 0.5 (SQL 투영 + 타입필터 + 삭제표시)"
             : @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
         cell.textLabel.textColor = [UIColor labelColor];
     }
@@ -935,6 +1424,15 @@ static void VNInstallSQLHooks(void) {
 - (void)projectionChanged:(UISwitch *)sw {
     VNSetBool(kKeyProjection, sw.on);
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"삭제된 메시지 보기"
+        message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)badgeChanged:(UISwitch *)sw {
+    VNSetBool(kKeyBadge, sw.on);
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"삭제된 메시지 [삭제됨] 표시"
         message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
@@ -1073,13 +1571,33 @@ static void VanishInit(void) {
         VNSetBool(kKeyShakeMenu, YES);
         VNSetBool(kKeyHaptics, YES);
         VNSetBool(kKeyProjection, YES);
+        VNSetBool(kKeyBadge, YES);
         [d setObject:@(1) forKey:kKeySetupDone];
         [d synchronize];
     }
     vnProjectionEnabled = VNBool(kKeyProjection, YES);
+    vnBadgeEnabled = VNBool(kKeyBadge, YES);
+    BOOL ads = VNBool(kKeyAdsHidden, YES);
 
-    NSLog(@"[Vanish] loaded — %@", [NSBundle mainBundle].bundleIdentifier);
-    VNInstallShakeHooks();
-    if (VNBool(kKeyAdsHidden, YES)) { VNHideAds(); VNCollapseAdViews(); }
+    // (v4) 스플래시 지연 완화: constructor 에서는 꼭 필요한 것만 동기로 건다.
+    //   ① SQLite GOT 리바인딩(GRDB/본문 두 이미지만) — DB 열기 전에 필요해서 여기서 꼭 한다.
+    //   ② 광고 로더/콜백 무력화 + 광고 뷰·더보기 광고 컨테이너 접기 — NSClassFromString 훅만.
+    //      로그·배열 할당 없음.
     if (vnProjectionEnabled) { VNInstallSQLHooks(); }
+    int adHooks = 0;
+    if (ads) {
+        adHooks = VNHideAds();
+        VNHookAdViewClasses();
+    }
+
+    // 무거운 훅(비즈보드 셀 여러 클래스 · 흔들기 window/application 훅)과 요약 로그는
+    // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
+    // 첫 레이아웃 전에 실행되므로 셀/컨테이너 훅은 제때 걸린다.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (ads) { VNCollapseAdViews(); }
+        VNInstallShakeHooks();
+        NSLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@",
+              adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
+              vnReboundSlots, vnBadgeEnabled ? @"on" : @"off");
+    });
 }
