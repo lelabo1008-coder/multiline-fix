@@ -32,8 +32,8 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <CoreData/CoreData.h>
 #import <objc/runtime.h>
+// CoreData 심볼은 "-framework CoreData" 없이도 링크되도록 전부 런타임(NSClassFromString/문자열)으로 접근한다.
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -47,6 +47,13 @@
 static NSString *const kLVGuardKey = @"linevanish.unsend.guard";
 static NSString *const kLVVersion  = @"LineVanish v1";
 #define LV_DIAG_MAX 200
+
+// CoreData 알림 이름/ userInfo 키 (CoreData.framework 상수와 같은 문자열 값)
+#define LV_CD_CHANGE_NOTIF  @"NSManagedObjectContextObjectsDidChangeNotification"
+#define LV_CD_SAVE_NOTIF    @"NSManagedObjectContextDidSaveNotification"
+#define LV_CD_DELETED_KEY   @"deleted"
+#define LV_CD_UPDATED_KEY   @"updated"
+#define LV_CD_INSERTED_KEY  @"inserted"
 
 #pragma mark - 기본 도우미
 
@@ -87,6 +94,29 @@ static NSString *LVTrunc(id obj, NSUInteger max) {
     }
     if (len > max) [m appendString:@"…"];
     return m;
+}
+
+// 선언 없이 런타임으로만 아는 선택자 호출 (CoreData 등)
+static id LVInvoke0(id obj, NSString *selName) {
+    @try {
+        SEL sel = NSSelectorFromString(selName);
+        if (sel && [obj respondsToSelector:sel]) {
+            IMP imp = [obj methodForSelector:sel];
+            if (imp) return ((id (*)(id, SEL))imp)(obj, sel);
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static BOOL LVInvokeBool0(id obj, NSString *selName, BOOL fallback) {
+    @try {
+        SEL sel = NSSelectorFromString(selName);
+        if (sel && [obj respondsToSelector:sel]) {
+            IMP imp = [obj methodForSelector:sel];
+            if (imp) return ((BOOL (*)(id, SEL))imp)(obj, sel);
+        }
+    } @catch (NSException *e) {}
+    return fallback;
 }
 
 #pragma mark - 0) 진단 로그 링 버퍼 (200줄)
@@ -186,24 +216,34 @@ static BOOL LVIsManagedChat(id obj) {
 
 static NSString *LVOIDShort(id obj) {
     @try {
-        if (![obj isKindOfClass:[NSManagedObject class]]) return @"?";
-        NSManagedObjectID *oid = [(NSManagedObject *)obj objectID];
+        SEL oidSel = NSSelectorFromString(@"objectID");
+        if (![obj respondsToSelector:oidSel]) return @"?";
+        IMP imp = [obj methodForSelector:oidSel];
+        id oid = imp ? ((id (*)(id, SEL))imp)(obj, oidSel) : nil;
         if (!oid) return @"?";
-        NSString *u = oid.URIRepresentation.absoluteString;
+        id uri = nil;
+        SEL uriSel = NSSelectorFromString(@"URIRepresentation");
+        if ([oid respondsToSelector:uriSel]) {
+            IMP uimp = [oid methodForSelector:uriSel];
+            uri = uimp ? ((id (*)(id, SEL))uimp)(oid, uriSel) : nil;
+        }
+        NSString *u = [uri isKindOfClass:[NSURL class]] ? [(NSURL *)uri absoluteString] : @"";
         if (u.length > 0) {
             NSString *last = u.lastPathComponent;
             if (last.length > 0) return last;
             return LVTrunc(u, 60);
         }
-        return LVTrunc(oid.description, 60);
+        return LVTrunc(oid, 60);
     } @catch (NSException *e) { return @"?"; }
 }
 
 static id LVVal(id obj, NSString *key) {
     if (!obj || key.length == 0) return nil;
     @try {
-        if ([obj isKindOfClass:[NSManagedObject class]]) {
-            return [(NSManagedObject *)obj primitiveValueForKey:key];
+        SEL pv = NSSelectorFromString(@"primitiveValueForKey:");
+        if ([obj respondsToSelector:pv]) {
+            IMP imp = [obj methodForSelector:pv];
+            if (imp) return ((id (*)(id, SEL, NSString *))imp)(obj, pv, key);
         }
         return [obj valueForKey:key];
     } @catch (NSException *e) { return nil; }
@@ -348,7 +388,7 @@ static void (*gLvOrigPrepareForDeletion)(id, SEL) = NULL;
 static void (*gLvOrigChatPrepareForDeletion)(id, SEL) = NULL;
 static void (*gLvOrigDeleteAndAllMessages)(id, SEL) = NULL;
 static BOOL (*gLvOrigCanUnsendMessage)(id, SEL) = NULL;
-static id (*gLvOrigExecuteRequest)(id, SEL, NSPersistentStoreRequest *, NSManagedObjectContext *, NSError **) = NULL;
+static id (*gLvOrigExecuteRequest)(id, SEL, id, id, NSError **) = NULL;
 
 static void (*gLvOrigLinePB)(id, SEL, id) = NULL;
 static void (*gLvOrigLinePBW)(id, SEL, id) = NULL;
@@ -423,12 +463,14 @@ static BOOL LVShouldBypassGuardForMessage(id msg) {
     @try {
         id chat = LVMsgChatObject(msg);
         if (!chat) return YES;
-        if ([chat isKindOfClass:[NSManagedObject class]]) {
-            NSManagedObject *c = (NSManagedObject *)chat;
-            if (c.isDeleted) return YES;
-            NSManagedObjectContext *ctx = c.managedObjectContext;
+        Class mo = NSClassFromString(@"NSManagedObject");
+        if (mo && [chat isKindOfClass:mo]) {
+            id c = chat;
+            if (LVInvokeBool0(c, @"isDeleted", NO)) return YES;
+            id ctx = LVInvoke0(c, @"managedObjectContext");
             if (!ctx) return YES;
-            if ([ctx.deletedObjects containsObject:c]) return YES;
+            id dels = LVInvoke0(ctx, @"deletedObjects");
+            if ([dels isKindOfClass:[NSSet class]] && [(NSSet *)dels containsObject:c]) return YES;
         }
     } @catch (NSException *e) {}
     return LVBurstBypass();
@@ -557,21 +599,26 @@ static BOOL LVHookCanUnsendMessage(id self, SEL _cmd) {
     return r;
 }
 
-static id LVHookExecuteRequest(id self, SEL _cmd, NSPersistentStoreRequest *req,
-                               NSManagedObjectContext *ctx, NSError **err) {
+static id LVHookExecuteRequest(id self, SEL _cmd, id req, id ctx, NSError **err) {
     @try {
-        if ([req isKindOfClass:[NSBatchDeleteRequest class]]) {
-            NSFetchRequest *fr = [(NSBatchDeleteRequest *)req fetchRequest];
+        Class cDel = NSClassFromString(@"NSBatchDeleteRequest");
+        Class cUpd = NSClassFromString(@"NSBatchUpdateRequest");
+        if (cDel && [req isKindOfClass:cDel]) {
+            id fr = LVInvoke0(req, @"fetchRequest");
+            id en = LVInvoke0(fr, @"entityName");
+            id pred = LVInvoke0(fr, @"predicate");
             LVLogFormat(@"[LV][D] HOOK-BATCH delete entity=%@ pred=%@",
-                        fr.entityName ?: @"?", LVTrunc(fr.predicate.description, 100));
-        } else if ([req isKindOfClass:[NSBatchUpdateRequest class]]) {
-            NSBatchUpdateRequest *ur = (NSBatchUpdateRequest *)req;
-            NSDictionary *props = ur.propertiesToUpdate;
+                        LVTrunc(en, 40), LVTrunc(pred, 100));
+        } else if (cUpd && [req isKindOfClass:cUpd]) {
+            id en = LVInvoke0(req, @"entityName");
+            id props = LVInvoke0(req, @"propertiesToUpdate");
+            id pred = LVInvoke0(req, @"predicate");
             NSMutableArray *keys = [NSMutableArray array];
-            for (id k in props) { if (keys.count < 8) [keys addObject:LVTrunc(k, 30)]; }
+            if ([props isKindOfClass:[NSDictionary class]]) {
+                for (id k in (NSDictionary *)props) { if (keys.count < 8) [keys addObject:LVTrunc(k, 30)]; }
+            }
             LVLogFormat(@"[LV][D] HOOK-BATCH update entity=%@ keys=[%@] pred=%@",
-                        ur.entityName ?: @"?", [keys componentsJoinedByString:@","],
-                        LVTrunc(ur.predicate.description, 100));
+                        LVTrunc(en, 40), [keys componentsJoinedByString:@","], LVTrunc(pred, 100));
         }
     } @catch (NSException *e) {}
     if (gLvOrigExecuteRequest) return gLvOrigExecuteRequest(self, _cmd, req, ctx, err);
@@ -630,17 +677,6 @@ static UIViewController *LVTopViewController(void) {
 }
 
 // 뷰(또는 상위 뷰)에서 ManagedMessage 객체를 찾아본다. 실패는 정상(로그용 보조).
-static id LVCallNoArg(id obj, NSString *selName) {
-    @try {
-        SEL sel = NSSelectorFromString(selName);
-        if (sel && [obj respondsToSelector:sel]) {
-            IMP imp = [obj methodForSelector:sel];
-            if (imp) return ((id (*)(id, SEL))imp)(obj, sel);
-        }
-    } @catch (NSException *e) {}
-    return nil;
-}
-
 static id LVFindMessageInView(UIView *view) {
     Class mm = LVManagedMessageClass();
     if (!mm || !view) return nil;
@@ -649,12 +685,12 @@ static id LVFindMessageInView(UIView *view) {
         @try {
             NSArray<NSString *> *sels = @[@"message", @"managedMessage", @"messageItem", @"messageModel"];
             for (NSString *sn in sels) {
-                id x = LVCallNoArg(v, sn);
+                id x = LVInvoke0(v, sn);
                 if (!x) continue;
                 if ([x isKindOfClass:mm]) return x;
                 // 래퍼(뷰모델 등)면 그 안의 message/managedMessage 를 한 단계 더 본다
                 for (NSString *sn2 in @[@"message", @"managedMessage"]) {
-                    id y = LVCallNoArg(x, sn2);
+                    id y = LVInvoke0(x, sn2);
                     if (y && [y isKindOfClass:mm]) return y;
                 }
             }
@@ -896,10 +932,14 @@ static void LVAddObserver(NSString *name, void (^handler)(NSNotification *)) {
 static NSArray<NSString *> *LVChangedKeysOf(id obj) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     @try {
-        if ([obj isKindOfClass:[NSManagedObject class]]) {
-            NSDictionary *cv = [(NSManagedObject *)obj changedValues];
-            for (id k in cv) {
-                if ([k isKindOfClass:[NSString class]]) [out addObject:(NSString *)k];
+        SEL cvSel = NSSelectorFromString(@"changedValues");
+        if ([obj respondsToSelector:cvSel]) {
+            IMP imp = [obj methodForSelector:cvSel];
+            id cv = imp ? ((id (*)(id, SEL))imp)(obj, cvSel) : nil;
+            if ([cv isKindOfClass:[NSDictionary class]]) {
+                for (id k in (NSDictionary *)cv) {
+                    if ([k isKindOfClass:[NSString class]]) [out addObject:(NSString *)k];
+                }
             }
         }
     } @catch (NSException *e) {}
@@ -920,7 +960,7 @@ static void LVHandleCDChange(NSNotification *note) {
     if (![ui isKindOfClass:[NSDictionary class]]) return;
 
     // 삭제
-    id del = ui[NSDeletedObjectsKey];
+    id del = ui[LV_CD_DELETED_KEY];
     if ([del isKindOfClass:[NSSet class]] && [(NSSet *)del count] > 0) {
         NSSet *set = (NSSet *)del;
         NSUInteger msgN = 0, shown = 0, chatN = 0;
@@ -944,7 +984,7 @@ static void LVHandleCDChange(NSNotification *note) {
     }
 
     // 갱신
-    id upd = ui[NSUpdatedObjectsKey];
+    id upd = ui[LV_CD_UPDATED_KEY];
     if ([upd isKindOfClass:[NSSet class]] && [(NSSet *)upd count] > 0) {
         NSSet *set = (NSSet *)upd;
         NSUInteger msgShown = 0;
@@ -973,7 +1013,7 @@ static void LVHandleCDChange(NSNotification *note) {
     }
 
     // 삽입
-    id ins = ui[NSInsertedObjectsKey];
+    id ins = ui[LV_CD_INSERTED_KEY];
     if ([ins isKindOfClass:[NSSet class]] && [(NSSet *)ins count] > 0) {
         NSSet *set = (NSSet *)ins;
         for (id o in set) {
@@ -1000,19 +1040,19 @@ static void LVHandleCDSave(NSNotification *note) {
     NSDictionary *ui = note.userInfo;
     if (![ui isKindOfClass:[NSDictionary class]]) return;
     NSUInteger mDel = 0, mUpd = 0, mIns = 0, cDel = 0, cUpd = 0, cIns = 0;
-    id v = ui[NSDeletedObjectsKey];
+    id v = ui[LV_CD_DELETED_KEY];
     if ([v isKindOfClass:[NSSet class]]) {
         for (id o in (NSSet *)v) {
             @try { if (LVIsManagedMessage(o)) mDel++; else if (LVIsManagedChat(o)) cDel++; } @catch (NSException *e) {}
         }
     }
-    v = ui[NSUpdatedObjectsKey];
+    v = ui[LV_CD_UPDATED_KEY];
     if ([v isKindOfClass:[NSSet class]]) {
         for (id o in (NSSet *)v) {
             @try { if (LVIsManagedMessage(o)) mUpd++; else if (LVIsManagedChat(o)) cUpd++; } @catch (NSException *e) {}
         }
     }
-    v = ui[NSInsertedObjectsKey];
+    v = ui[LV_CD_INSERTED_KEY];
     if ([v isKindOfClass:[NSSet class]]) {
         for (id o in (NSSet *)v) {
             @try { if (LVIsManagedMessage(o)) mIns++; else if (LVIsManagedChat(o)) cIns++; } @catch (NSException *e) {}
@@ -1057,10 +1097,10 @@ static void LVHandleLineNotif(NSNotification *note) {
 }
 
 static void LVRegisterObservers(void) {
-    LVAddObserver(NSManagedObjectContextObjectsDidChangeNotification, ^(NSNotification *note) {
+    LVAddObserver(LV_CD_CHANGE_NOTIF, ^(NSNotification *note) {
         LVHandleCDChange(note);
     });
-    LVAddObserver(NSManagedObjectContextDidSaveNotification, ^(NSNotification *note) {
+    LVAddObserver(LV_CD_SAVE_NOTIF, ^(NSNotification *note) {
         LVHandleCDSave(note);
     });
     NSArray<NSString *> *names = @[
@@ -1094,7 +1134,7 @@ static void LVInstallCoreDataHooks(void) {
     }
     Class psc = NSClassFromString(@"NSPersistentStoreCoordinator");
     if (psc) {
-        gLvOrigExecuteRequest = (id (*)(id, SEL, NSPersistentStoreRequest *, NSManagedObjectContext *, NSError **))
+        gLvOrigExecuteRequest = (id (*)(id, SEL, id, id, NSError **))
             LVHookMethod(psc, NSSelectorFromString(@"executeRequest:withContext:error:"), (IMP)LVHookExecuteRequest);
         gLvH2Batch = (gLvOrigExecuteRequest != NULL);
     }
