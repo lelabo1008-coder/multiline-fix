@@ -47,12 +47,17 @@ static void VNNoopIMP(id self, SEL _cmd, ...) {
     // 인자·반환값을 모두 무시한다(void 반환 셀렉터 전용).
 }
 
-static BOOL VNHookNoop(NSString *className, SEL sel) {
+static BOOL VNNoopBoolIMP(id self, SEL _cmd, ...) {
+    // BOOL 을 돌려주는 로더(예: BizBoardProvider -loadWithUserObject:...)는 "실패"로 응답한다.
+    return NO;
+}
+
+static BOOL VNHookNoop(NSString *className, SEL sel, BOOL returnsBool) {
     Class cls = NSClassFromString(className);
     if (!cls) return NO;
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return NO;
-    method_setImplementation(m, (IMP)VNNoopIMP);
+    method_setImplementation(m, returnsBool ? (IMP)VNNoopBoolIMP : (IMP)VNNoopIMP);
     return YES;
 }
 
@@ -65,26 +70,98 @@ static NSMutableArray<NSString *> *VNHookedLog(void) {
 
 static void VNHideAds(void) {
     // (a) SDK 로더: 요청 자체를 막는다(트래킹/과금 요청 없음).
+    //     ※ 항목 = @[클래스, 셀렉터, @"B"(BOOL 반환) 또는 @"v"(void)]
     NSArray *loaderHooks = @[
-        @[@"_TtC7AdFitPM19AdFitNativeAdLoader",  @"loadAdWithKeyword:regionId:duplicateKey:"],
-        @[@"_TtC7AdFitPM18FriendFeedAdLoader",    @"loadAdWithPosition:"],
-        @[@"_TtC7AdFitPM17AdFitBannerAdView",     @"loadAd"],
+        // AdFit 네이티브/배너 계열
+        @[@"_TtC7AdFitPM19AdFitNativeAdLoader",    @"loadAdWithKeyword:regionId:duplicateKey:", @"v"],
+        @[@"_TtC7AdFitPM18FriendFeedAdLoader",     @"loadAdWithPosition:",                     @"v"],
+        @[@"_TtC7AdFitPM23ShortFormNativeAdLoader", @"loadAdWithPosition:",                    @"v"],
+        @[@"_TtC7AdFitPM22AdFitQuickViewAdLoader", @"loadAdWithKeyword:regionId:",             @"v"],
+        @[@"_TtC7AdFitPM11NasAdLoader",            @"loadAd",                                  @"v"],
+        @[@"_TtC7AdFitPM17ThreadAdLoader",         @"loadAd",                                  @"v"],
+        @[@"_TtC7AdFitPM17BrandChipAdLoader",      @"loadAd",                                  @"v"],
+        @[@"_TtC7AdFitPM18AdFitFocusAdLoader",     @"loadAd",                                  @"v"],
+        @[@"_TtC7AdFitPM17AdFitBannerAdView",      @"loadAd",                                  @"v"],
+        @[@"_TtC7AdFitPM23AdFitGlobalBannerAdView", @"loadAd",                                 @"v"],
+        @[@"_TtC7AdFitPM14BizBoardAdView",         @"loadAd",                                  @"v"],
+        // 비즈보드(채팅목록·오픈채팅 탭 상단) — 이걸 막아야 광고 "자리(여백)" 자체가 생기지 않는다.
+        @[@"_TtC7AdFitPM16BizBoardProvider",       @"loadWithUserObject:contentObject:duplicateKey:", @"B"],
+        @[@"_TtC7AdFitPM16BizBoardProvider",       @"firstLoadWithDuplicateKey:",              @"v"],
     ];
-    // (b) 카카오톡 델리게이트: 혹시 다른 경로로 광고가 와도 화면에 붙이지 않는다.
+    // (b) 카카오톡·각 모듈 델리게이트: 혹시 다른 경로로 광고가 와도 화면에 붙이지 않는다.
     NSArray *appHooks = @[
-        @[@"_TtC9KakaoTalk18ChatsListAdService",                     @"nativeAdLoaderDidReceiveAd:"],
-        @[@"_TtC9KakaoTalk20ChatsBizboardManager",                   @"bizBoardProviderDidReceiveAd:"],
-        @[@"_TtC9KakaoTalk24OpenChatsBizboardManager",               @"bizBoardProviderDidReceiveAd:"],
-        @[@"_TtC9KakaoTalk21GlobalBizboardManager",                  @"adViewDidReceiveAd:"],
-        @[@"_TtC23FriendsFeedPresentation32FriendsListGlobalBizboardManager", @"adViewDidReceiveAd:"],
+        // 채팅 탭
+        @[@"_TtC9KakaoTalk18ChatsListAdService",                     @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC9KakaoTalk20ChatsBizboardManager",                   @"bizBoardProviderDidReceiveAd:", @"v"],
+        @[@"_TtC11TalkAppBase15BizboardManager",                     @"bizBoardProviderDidReceiveAd:", @"v"],
+        // 오픈채팅 탭
+        @[@"_TtC9KakaoTalk24OpenChatsBizboardManager",               @"bizBoardProviderDidReceiveAd:", @"v"],
+        @[@"_TtC9KakaoTalk27OpenChatsTabBizboardManager",            @"bizBoardProviderDidReceiveAd:", @"v"],
+        @[@"_TtC8OpenLinkP33_1DB0A36F79B52207651242425005DB9B27OpenChatListBannerAdService", @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC8OpenLink27OpenChatFeedAdCellViewModel",             @"threadAdLoaderDidReceiveAd:", @"v"],
+        // 친구 탭 / 친구 피드
+        @[@"_TtC23FriendsFeedPresentation32FriendsListGlobalBizboardManager", @"adViewDidReceiveAd:", @"v"],
+        @[@"_TtC23FriendsFeedPresentation34FriendsBirthdayListBizboardManager", @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC17FriendsFeedDomain21FriendBizboardManager",         @"bizBoardProviderDidReceiveAd:", @"v"],
+        @[@"_TtC17FriendsFeedDomain25FriendListBizboardManager",     @"bizBoardProviderDidReceiveAd:", @"v"],
+        @[@"_TtC15FriendsFeedDataP33_833E56AAC4A2454FD0B5AFA8BEFB5F9517FeedADLoadHandler", @"friendFeedAdLoaderDidReceiveAd:", @"v"],
+        // 더보기 탭
+        @[@"_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC9KakaoTalk30MoreTabLocalBizboardADProvider",         @"nativeAdLoaderDidReceiveAds:", @"v"],
+        @[@"_TtC9KakaoTalk23MoreTabNativeADProvider",                @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC9KakaoTalk23MoreTabNativeADProvider",                @"nativeAdLoaderDidReceiveAds:", @"v"],
+        // 전역 배너 / 기타 탭
+        @[@"_TtC9KakaoTalk21GlobalBizboardManager",                  @"adViewDidReceiveAd:", @"v"],
+        @[@"_TtC16ShortFormTabDataP33_3084A0625F7B2C07971A8A4421FE874E17ShortFormADLoader", @"shortFormNativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC11TalkAppBaseP33_65BFABE6C24503B800EA911456D182DF27BrandChipADLoaderSDKWrapper", @"brandChipAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC10PlusFriend24PlusFriendDataController",             @"nativeAdLoaderDidReceiveAds:", @"v"],
+        @[@"_TtC9VoiceTalk17VTNativeAdManager",                      @"nativeAdLoaderDidReceiveAd:", @"v"],
+        @[@"_TtC9VoiceTalk8VTAdView",                                @"adViewDidReceiveAd:", @"v"],
     ];
 
-    for (NSArray *pair in [loaderHooks arrayByAddingObjectsFromArray:appHooks]) {
-        if (VNHookNoop(pair[0], NSSelectorFromString(pair[1]))) {
-            [VNHookedLog() addObject:[NSString stringWithFormat:@"%@ -%@", pair[0], pair[1]]];
+    for (NSArray *hook in [loaderHooks arrayByAddingObjectsFromArray:appHooks]) {
+        BOOL isBool = [hook[2] isEqualToString:@"B"];
+        if (VNHookNoop(hook[0], NSSelectorFromString(hook[1]), isBool)) {
+            [VNHookedLog() addObject:[NSString stringWithFormat:@"%@ -%@", hook[0], hook[1]]];
         }
     }
     NSLog(@"[Vanish] ads hidden — hooks: %@", VNHookedLog());
+}
+
+static IMP VNAddOverride(Class cls, SEL sel, IMP newIMP);   // 아래(진입점 앞)에서 정의
+
+static NSMutableDictionary<NSString *, NSValue *> *VNOrigAdMove(void) {
+    static NSMutableDictionary *m;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ m = [NSMutableDictionary dictionary]; });
+    return m;
+}
+
+static void VNAdViewDidMoveToSuperview(id self, SEL _cmd) {
+    NSString *key = NSStringFromClass([self class]);
+    NSValue *boxed = VNOrigAdMove()[key];
+    if (boxed) { IMP orig = [boxed pointerValue]; ((void (*)(id, SEL))orig)(self, _cmd); }
+    // 광고를 못 받은 빈 뷰가 레이아웃 높이를 잡고 있으면 "여백"만 남는다 → 0으로 접는다.
+    UIView *v = (UIView *)self;
+    v.hidden = YES;
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    [v.heightAnchor constraintEqualToConstant:0].active = YES;
+}
+
+static void VNCollapseAdViews(void) {
+    //※ 셀(CollectionCell/TableCell)에는 적용하지 않는다. 목록 레이아웃을 깨뜨릴 수 있다.
+    NSArray *names = @[
+        @"_TtC7AdFitPM23AdFitGlobalBannerAdView",
+        @"_TtC7AdFitPM17AdFitBannerAdView",
+        @"_TtC7AdFitPM14BizBoardAdView",
+    ];
+    for (NSString *name in names) {
+        Class cls = NSClassFromString(name);
+        if (!cls) continue;
+        IMP orig = VNAddOverride(cls, @selector(didMoveToSuperview), (IMP)VNAdViewDidMoveToSuperview);
+        if (orig) VNOrigAdMove()[name] = [NSValue valueWithPointer:orig];
+    }
+    NSLog(@"[Vanish] ad views collapsed — %@", VNOrigAdMove().allKeys);
 }
 
 #pragma mark - 2) 설정 화면
@@ -352,5 +429,5 @@ static void VanishInit(void) {
 
     NSLog(@"[Vanish] loaded — %@", [NSBundle mainBundle].bundleIdentifier);
     VNInstallShakeHooks();
-    if (VNBool(kKeyAdsHidden, YES)) VNHideAds();
+    if (VNBool(kKeyAdsHidden, YES)) { VNHideAds(); VNCollapseAdViews(); }
 }
