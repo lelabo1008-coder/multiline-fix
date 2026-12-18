@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v13 (미디어 배지 frame 기반 + 다음 프레임 재배치)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v14 (배지 시간 위 이동 + UPDATE 진단 로그)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -101,6 +101,17 @@
 //                        배지 54×20, x=maxX(target)-60, y=minY(target)+6 (클램프: x≥4, y≥2, x+bw≤width-4),
 //                        zPosition 9999 + bringSubviewToFront. 진단 로그 "[diag][badge] placed ..." 최대 6회.
 //                        — 설정 화면 버전 표기 "Vanish 1.3".
+//                  · v14: 미디어 [삭제됨] 배지를 사진 안쪽 우상단 → "시간 바로 위" 3pt 로 이동.
+//                        container 서브트리에서 ChatBubble.BubbleStatusStackView(width>10, height>8, hidden==NO)를
+//                        찾아 statusRect 계산 → bw=50, bh=18, y=statusRect.y - bh - 3.
+//                        받은(ReceivedBubbleCell): x=statusRect.x / 보낸(SentBubbleCell): x=statusRect.maxX-bw.
+//                        statusRect 없으면 폴백: 받은 x=target.maxX+6, 보낸 x=target.x-bw-6, y=target.maxY-38.
+//                        클램프 x≥4, x+bw≤width-4, y≥2, y+bh≤height-2.
+//                        진단 로그 "[diag][badge] placed frame=… statusRect=… targetRect=… sent=%d" 최대 6회.
+//                        + WRITE SQL 진단: prepare 성공 후 zSql 이 UPDATE+message 또는 INSERT+deleted 이면
+//                        "[Vanish][SQL] WRITE seen: …" (최대 30회, vnUpdLogs), bind_int64/bind_text 값은
+//                        "[Vanish][SQL] WRITE bind #i = v …" (최대 60회, vnUpdBindLogs).
+//                        — 설정 화면 버전 표기 "Vanish 1.4".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -414,6 +425,7 @@ typedef struct {
     int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
     int (*prepare_v3)(sqlite3 *, const char *, int, unsigned int, sqlite3_stmt **, const char **);
     int (*bind_int64)(sqlite3_stmt *, int, long long);
+    int (*bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));   // (v14) WRITE bind 진단용
     long long (*column_int64)(sqlite3_stmt *, int);
     const char *(*sql)(sqlite3_stmt *);
     const char *(*column_name)(sqlite3_stmt *, int);
@@ -433,6 +445,8 @@ static int vnColumnMasked = 0;
 static int vnBindNeutralized = 0;
 static int vnTypePredicateRewrites = 0;
 static int vnTypePredicateLogs = 0;
+static int vnUpdLogs = 0;               // (v14) WRITE(UPDATE/INSERT) SQL prepare 로그 최대 30회
+static int vnUpdBindLogs = 0;           // (v14) WRITE SQL bind 값 로그 최대 60회
 static int vnBadgeApplied = 0;
 static int vnBadgeCaptured = 0;
 static int vnReboundSlots = 0;
@@ -826,6 +840,14 @@ static const char *vn_stmt_sql(vn_lane *L, sqlite3_stmt *stmt) {
     return L->sql(stmt);
 }
 
+// (v14) 진단 대상 WRITE SQL 판별: UPDATE + message(openchatmessage 포함) 또는 INSERT + deleted
+static BOOL vn_sql_is_write_diag(const char *sql, size_t n) {
+    if (!sql || n == 0 || n > (1u << 20)) return NO;
+    if (vn_has_ci(sql, n, "update") && vn_has_ci(sql, n, "message")) return YES;
+    if (vn_has_ci(sql, n, "insert") && vn_has_ci(sql, n, "deleted")) return YES;
+    return NO;
+}
+
 // kind: 0 = sqlite3_prepare, 1 = sqlite3_prepare_v2, 2 = sqlite3_prepare_v3
 static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, int nByte,
                            unsigned int flags, sqlite3_stmt **ppStmt, const char **pzTail) {
@@ -895,6 +917,14 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
         if (pzTail && *pzTail) {
             size_t origLen = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
             *pzTail = zSql + origLen;
+        }
+    }
+    // (v14) 진단: 내가 '모두에게서 삭제'할 때 나가는 UPDATE / INSERT SQL 원문 로그(prepare 성공 후, 최대 30회)
+    if (rc == 0 && zSql && __atomic_load_n(&vnUpdLogs, __ATOMIC_RELAXED) < 30) {
+        size_t zn = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
+        if (vn_sql_is_write_diag(zSql, zn)) {
+            int k = __atomic_fetch_add(&vnUpdLogs, 1, __ATOMIC_RELAXED);
+            if (k < 30) VNLog(@"[Vanish][SQL] WRITE seen: %.260s", zSql);
         }
     }
     if (tmp) free(tmp);
@@ -994,6 +1024,14 @@ static void vn_capture_deleted_media(vn_lane *L, sqlite3_stmt *stmt, const char 
 
 static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value) {
     if (!L->bind_int64) return 0;
+    // (v14) 진단: WRITE SQL(UPDATE+message / INSERT+deleted)의 bind_int64 값 로그(최대 60회)
+    if (stmt && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 60) {
+        const char *ws = vn_stmt_sql(L, stmt);
+        if (ws && vn_sql_is_write_diag(ws, strlen(ws))) {
+            int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
+            if (wk < 60) VNLog(@"[Vanish][SQL] WRITE bind #%d = %lld (%.100s)", idx, value, ws);
+        }
+    }
     if (value == 0x4000 && vnProjectionEnabled && stmt) {
         const char *sql = vn_stmt_sql(L, stmt);
         if (sql && vn_sql_is_message_read(sql)) {
@@ -1006,6 +1044,23 @@ static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value
         }
     }
     return L->bind_int64(stmt, idx, value);
+}
+
+// (v14) 진단: WRITE SQL 의 sqlite3_bind_text 값 로그(최대 60회, vnUpdBindLogs 공유)
+static int vn_bind_text_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, const char *text, int nByte,
+                             void (*destructor)(void *)) {
+    if (!L->bind_text) return 0;
+    if (stmt && text && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 60) {
+        const char *ws = vn_stmt_sql(L, stmt);
+        if (ws && vn_sql_is_write_diag(ws, strlen(ws))) {
+            int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
+            if (wk < 60) {
+                int lim = (nByte >= 0 && nByte < 100) ? nByte : 100;
+                VNLog(@"[Vanish][SQL] WRITE text #%d = \"%.*s\" (%.100s)", idx, lim, text, ws);
+            }
+        }
+    }
+    return L->bind_text(stmt, idx, text, nByte, destructor);
 }
 
 static long long vn_column_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
@@ -1259,6 +1314,9 @@ static int vn_##tag##_prepare_v3(sqlite3 *db, const char *z, int n, unsigned int
 static int vn_##tag##_bind_int64(sqlite3_stmt *st, int i, long long v) {                           \
     return vn_bind_impl(&lane, st, i, v);                                                          \
 }                                                                                                  \
+static int vn_##tag##_bind_text(sqlite3_stmt *st, int i, const char *v, int n, void (*d)(void *)) { \
+    return vn_bind_text_impl(&lane, st, i, v, n, d);                                               \
+}                                                                                                  \
 static long long vn_##tag##_column_int64(sqlite3_stmt *st, int i) {                                \
     return vn_column_impl(&lane, st, i);                                                           \
 }                                                                                                  \
@@ -1424,6 +1482,8 @@ static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
                       dlsym(L->handle, "sqlite3_prepare_v3");
     L->bind_int64   = (int (*)(sqlite3_stmt *, int, long long))
                       dlsym(L->handle, "sqlite3_bind_int64");
+    L->bind_text    = (int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *)))
+                      dlsym(L->handle, "sqlite3_bind_text");
     L->column_int64 = (long long (*)(sqlite3_stmt *, int))
                       dlsym(L->handle, "sqlite3_column_int64");
     L->sql          = (const char *(*)(sqlite3_stmt *))dlsym(L->handle, "sqlite3_sql");
@@ -1438,7 +1498,7 @@ static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
 static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
                            void *hookPrepare, void *hookV2, void *hookV3,
                            void *hookBind, void *hookColumn,
-                           void *hookText, void *hookBytes) {
+                           void *hookText, void *hookBytes, void *hookBindText) {
     if (!L || !mh) return;
     void *cap = NULL;
     if (L->prepare_v2) {
@@ -1461,6 +1521,11 @@ static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
         cap = NULL;
         vn_rebind_in_image(mh, "sqlite3_bind_int64", hookBind, (void *)L->bind_int64, L->libName, &cap, 1);
         if (cap) L->bind_int64 = (int (*)(sqlite3_stmt *, int, long long))cap;
+    }
+    if (L->bind_text) {
+        cap = NULL;
+        vn_rebind_in_image(mh, "sqlite3_bind_text", hookBindText, (void *)L->bind_text, L->libName, &cap, 1);
+        if (cap) L->bind_text = (int (*)(sqlite3_stmt *, int, const char *, int, void (*)(void *)))cap;
     }
     if (L->column_int64) {
         cap = NULL;
@@ -1514,14 +1579,16 @@ static void VNInstallSQLHooks(void) {
                        (void *)vn_grdb_prepare, (void *)vn_grdb_prepare_v2,
                        (void *)vn_grdb_prepare_v3, (void *)vn_grdb_bind_int64,
                        (void *)vn_grdb_column_int64,
-                       (void *)vn_grdb_column_text, (void *)vn_grdb_column_bytes);
+                       (void *)vn_grdb_column_text, (void *)vn_grdb_column_bytes,
+                       (void *)vn_grdb_bind_text);
     }
     if (okMain && hdrMain && hdrMain->magic == MH_MAGIC_64) {
         vn_lane_rebind(&vnLaneMain, (const struct mach_header_64 *)hdrMain,
                        (void *)vn_main_prepare, (void *)vn_main_prepare_v2,
                        (void *)vn_main_prepare_v3, (void *)vn_main_bind_int64,
                        (void *)vn_main_column_int64,
-                       (void *)vn_main_column_text, (void *)vn_main_column_bytes);
+                       (void *)vn_main_column_text, (void *)vn_main_column_bytes,
+                       (void *)vn_main_bind_text);
     }
 }
 
@@ -1709,11 +1776,62 @@ static UIView *VNMediaBadgeFindTarget(UIView *container) {
     return best;
 }
 
-// (v13) 배지 좌표 계산 + 적용 (frame 기반). targetRect 를 돌려준다.
-//   우선순위: ① mv(MediaMessageCellView) bounds>20 → convertRect ② 큰 UIImageView/미디어 뷰
+// (v14) 셀/컨테이너 트리에서 보낸(SentBubbleCell)·받은(ReceivedBubbleCell) 말풍선 여부 판별.
+static BOOL VNMediaBadgeIsSent(UITableViewCell *cell, UIView *container) {
+    NSString *cn = cell ? (NSStringFromClass([cell class]) ?: @"") : @"";
+    if ([cn containsString:@"Sent"]) return YES;
+    if ([cn containsString:@"Received"]) return NO;
+    if (cell) {
+        id coord = VNIvarObject(cell, "coordinator");
+        if (coord) {
+            NSString *ccn = NSStringFromClass([coord class]) ?: @"";
+            if ([ccn containsString:@"Sent"]) return YES;
+            if ([ccn containsString:@"Received"]) return NO;
+        }
+    }
+    if (container) {
+        UIView *queue[128];
+        int tail = 0;
+        queue[tail++] = container;
+        for (int head = 0; head < tail && head < 128; head++) {
+            UIView *v = queue[head];
+            NSString *vcn = NSStringFromClass([v class]) ?: @"";
+            if ([vcn containsString:@"SentBubble"]) return YES;
+            if ([vcn containsString:@"ReceivedBubble"]) return NO;
+            NSArray<UIView *> *subs = v.subviews;
+            NSUInteger n = subs.count;
+            if (n > 24) n = 24;
+            for (NSUInteger i = 0; i < n && tail < 128; i++) queue[tail++] = subs[i];
+        }
+    }
+    return NO;   // 기본은 받은 메시지 취급
+}
+
+// (v14) container 서브뷰 트리에서 시간·읽음표시가 들어있는 ChatBubble.BubbleStatusStackView 찾기.
+//   bounds.size.width > 10 && bounds.size.height > 8 && hidden == NO 인 첫 뷰.
+static UIView *VNMediaBadgeFindStatusView(UIView *container) {
+    if (!container) return nil;
+    UIView *queue[256];
+    int tail = 0;
+    queue[tail++] = container;
+    for (int head = 0; head < tail && head < 256; head++) {
+        UIView *v = queue[head];
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if ([cn containsString:@"BubbleStatusStackView"] &&
+            v.bounds.size.width > 10.0 && v.bounds.size.height > 8.0 && !v.hidden) {
+            return v;
+        }
+        NSArray<UIView *> *subs = v.subviews;
+        NSUInteger n = subs.count;
+        if (n > 24) n = 24;
+        for (NSUInteger i = 0; i < n && tail < 256; i++) queue[tail++] = subs[i];
+    }
+    return nil;
+}
+
+// (v13) targetRect 계산: ① mv(MediaMessageCellView) bounds>20 → convertRect ② 큰 UIImageView/미디어 뷰
 //   ③ 폴백: ReceivedBubbleCell (56,8,60,20) / SentBubbleCell (width-72,8,60,20)
-static CGRect VNMediaBadgeLayout(UITableViewCell *cell, UIView *container, UIView *mv, UILabel *badge) {
-    const CGFloat bw = 54.0, bh = 20.0;
+static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, UIView *mv, BOOL sent) {
     CGRect target = CGRectMake(0.0, 0.0, 0.0, 0.0);
     BOOL found = NO;
     if (mv && [mv isDescendantOfView:container] && mv.bounds.size.width > 20.0 && mv.bounds.size.height > 20.0) {
@@ -1729,28 +1847,62 @@ static CGRect VNMediaBadgeLayout(UITableViewCell *cell, UIView *container, UIVie
     }
     if (!found) {
         CGFloat cw = container.bounds.size.width;
-        NSString *cn = NSStringFromClass([cell class]) ?: @"";
-        if ([cn containsString:@"Sent"]) target = CGRectMake(cw - 72.0, 8.0, 60.0, 20.0);
+        if (sent) target = CGRectMake(cw - 72.0, 8.0, 60.0, 20.0);
         else target = CGRectMake(56.0, 8.0, 60.0, 20.0);
     }
-    CGFloat x = target.origin.x + target.size.width - bw - 6.0;
-    CGFloat y = target.origin.y + 6.0;
-    CGFloat maxX = container.bounds.size.width - 4.0 - bw;
-    if (x > maxX) x = maxX;
-    if (x < 4.0) x = 4.0;
-    if (y < 2.0) y = 2.0;
-    badge.frame = CGRectMake(x, y, bw, bh);
     return target;
 }
 
 static int vnDiagBadgePlacedLogs = 0;    // (v13) 진단 — "[diag][badge] placed ..." 최대 6회
 
-// (v13) frame 기반 배지 배치 + 진단 로그 1줄(최대 6회).
+// (v14) frame 기반 배지 배치 — 시간(BubbleStatusStackView) 바로 위 3pt.
+//   · statusRect 있음: bh=18, bw=50, y = statusRect.y - bh - 3
+//       받은: x = statusRect.x (시간 왼쪽 끝 맞춤, x+bw > width-4 → width-bw-4)
+//       보낸: x = statusRect.maxX - bw (시간 오른쪽 끝 맞춤, x<4 → 4)
+//   · statusRect 없음(폴백): 받은 x = target.maxX + 6, 보낸 x = target.x - bw - 6
+//       y = target.maxY - 38 (말풍선 바깥 하단 시간 위)
+//   · 화면 밖 클램프: x>=4, x+bw<=width-4, y>=2, y+bh<=height-2
 static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv) {
     UIView *container = cell ? cell.contentView : nil;
     if (!container || !badge) return;
     if (badge.superview != container) [container addSubview:badge];
-    CGRect target = VNMediaBadgeLayout(cell, container, mv, badge);
+    BOOL sent = VNMediaBadgeIsSent(cell, container);
+    CGRect target = VNMediaBadgeTargetRect(cell, container, mv, sent);
+    const CGFloat bw = 50.0, bh = 18.0;
+    CGFloat cw = container.bounds.size.width;
+    CGFloat ch = container.bounds.size.height;
+
+    UIView *statusView = VNMediaBadgeFindStatusView(container);
+    CGRect statusRect = CGRectMake(0.0, 0.0, 0.0, 0.0);
+    BOOL hasStatus = NO;
+    if (statusView) {
+        statusRect = [statusView convertRect:statusView.bounds toView:container];
+        if (statusRect.size.width > 1.0 && statusRect.size.height > 1.0) hasStatus = YES;
+    }
+
+    CGFloat x = 0.0, y = 0.0;
+    if (hasStatus) {
+        y = statusRect.origin.y - bh - 3.0;
+        if (sent) {
+            x = (statusRect.origin.x + statusRect.size.width) - bw;
+            if (x < 4.0) x = 4.0;
+        } else {
+            x = statusRect.origin.x;
+            if (x + bw > cw - 4.0) x = cw - bw - 4.0;
+        }
+    } else {
+        if (sent) x = target.origin.x - bw - 6.0;
+        else x = target.origin.x + target.size.width + 6.0;
+        y = target.origin.y + target.size.height - 38.0;
+    }
+    if (x < 4.0) x = 4.0;
+    if (x + bw > cw - 4.0) x = cw - bw - 4.0;
+    if (x < 4.0) x = 4.0;
+    if (y < 2.0) y = 2.0;
+    if (y + bh > ch - 2.0) y = ch - bh - 2.0;
+    if (y < 2.0) y = 2.0;
+
+    badge.frame = CGRectMake(x, y, bw, bh);
     badge.hidden = NO;
     badge.alpha = 1.0;
     badge.layer.zPosition = 9999.0;
@@ -1758,11 +1910,11 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
     if (vnDiagBadgePlacedLogs < 6) {
         vnDiagBadgePlacedLogs++;
         CGRect f = badge.frame;
-        CGSize cs = container.bounds.size;
-        VNDiagAdd([NSString stringWithFormat:@"[diag][badge] placed frame=(%.0f,%.0f,%.0f,%.0f) targetRect=(%.0f,%.0f,%.0f,%.0f) container=(%.0f,%.0f) win=%d",
+        VNDiagAdd([NSString stringWithFormat:@"[diag][badge] placed frame=(%.0f,%.0f,%.0f,%.0f) statusRect=(%.0f,%.0f,%.0f,%.0f) targetRect=(%.0f,%.0f,%.0f,%.0f) sent=%d",
                    f.origin.x, f.origin.y, f.size.width, f.size.height,
+                   statusRect.origin.x, statusRect.origin.y, statusRect.size.width, statusRect.size.height,
                    target.origin.x, target.origin.y, target.size.width, target.size.height,
-                   cs.width, cs.height, (container.window != nil) ? 1 : 0]);
+                   sent ? 1 : 0]);
     }
 }
 
@@ -1878,15 +2030,15 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     //   willDisplayCell 시점에 즉시 1회 배치하고, 레이아웃 패스가 끝난 다음 메인큐 틱에 한 번 더 좌표를 잡는다.
     UILabel *badge = oldBadge;
     if (!badge) {
-        badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 54.0, 20.0)];
+        badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 50.0, 18.0)];
         badge.text = @" [삭제됨] ";
-        badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+        badge.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
         badge.textColor = [UIColor whiteColor];
         badge.backgroundColor = [UIColor colorWithRed:0.86 green:0.14 blue:0.14 alpha:0.92];
         badge.textAlignment = NSTextAlignmentCenter;
         badge.adjustsFontSizeToFitWidth = YES;
         badge.minimumScaleFactor = 0.7;
-        badge.layer.cornerRadius = 6.0;
+        badge.layer.cornerRadius = 5.0;
         badge.layer.masksToBounds = YES;
         badge.layer.zPosition = 9999.0;
         badge.userInteractionEnabled = NO;
@@ -2493,7 +2645,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.3";
+            cell.detailTextLabel.text = @"Vanish 1.4";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
