@@ -427,7 +427,7 @@ static void VNChatListDidLayout(id self, SEL _cmd) {
         if (c.constant != 0.0) {
             c.constant = 0.0;
             if ([self isKindOfClass:[UIViewController class]]) {
-                [(UIViewController *)self view] setNeedsLayout;
+                [[(UIViewController *)self view] setNeedsLayout];
             }
         }
     }
