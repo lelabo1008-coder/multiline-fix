@@ -214,7 +214,10 @@
 //                          O(n) 중복 스캔 제거(2,000건 × 2회 = 최대 4,000회의 O(n) 스캔 → 0회).
 //                        — (2) VNInstallSQLHooks(): 심볼 8개 × 이미지 2개 = 최대 16회의 전체 __got 스캔을
 //                          이미지당 1회(vn_rebind_image_batch)로 합침. 본문 __got 37,646칸 × 8회 → × 1회,
-//                          주소 비교가 빗나갈 때만 같은 순회에서 칸당 dladdr 1회. 비어 있는 lane 은 스킵.
+//                          주소 비교가 빗나간 심볼은 이미지의 chained-fixups imports 표(vn_image_import_mask)로
+//                          import 여부를 먼저 확인해, import 하지 않는 심볼의 dladdr 전수 폴백을 생략한다
+//                          (본문: prepare_v2/v3·bind_int64·bind_text 4심볼 × 37,646칸 = 150,584회 dladdr → 0회,
+//                           GRDB: prepare × 1,130칸 = 1,130회 → 0회). 표를 못 읽을 때만 예전 dladdr 폴백.
 //                        — (3) VNHideAds(): NSArray 리터럴 33개(서브 배열·문자열) 할당 → 정적 C 표(objc_getClass/
 //                          sel_registerName). VNHookCryptoDecrypt(): NSClassFromString/NSSelectorFromString →
 //                          objc_getClass/sel_registerName.
@@ -2041,6 +2044,81 @@ typedef struct {
 #define VN_REBIND_MAX_SPECS 16
 #define VN_REBIND_MAX_HITS  64
 
+#ifndef LC_DYLD_CHAINED_FIXUPS
+#define LC_DYLD_CHAINED_FIXUPS 0x80000034
+#endif
+
+// (final-fast) 이미지의 chained-fixups imports 표에서 specs[] 의 심볼명(앞 '_' 생략)이 실제로 import 되는지
+//   한 번의 순회로 비트마스크를 만들어 돌려준다. 표가 없거나(구형 바이너리)·형식 미지원·범위 검사 실패면
+//   *known=NO 로 두고 0 을 돌려준다(호출자는 예전처럼 dladdr 이름 대조 폴백을 그대로 돌린다).
+//   근거: 본문 바이너리는 __got 37,646칸이지만 sqlite3_* import 는 prepare·column_int64·column_text·
+//   column_bytes 4개뿐이라, dlsym 주소 비교가 빗나간 prepare_v2/v3·bind_int64·bind_text 의 dladdr 전수
+//   폴백(4 × 37,646회)은 끝까지 헛수고였다. GRDB 는 반대로 prepare 만 import 하지 않는다.
+static uint32_t vn_image_import_mask(const struct mach_header_64 *mh, const vn_rebind_spec *specs,
+                                     int nSpec, BOOL *known) {
+    if (known) *known = NO;
+    if (!mh || !specs || nSpec <= 0) return 0;
+    const uint8_t *base = (const uint8_t *)mh;
+    const uint8_t *fix = NULL;
+    uint32_t fixSize = 0;
+    for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
+        const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
+        if (c->cmdsize < sizeof(struct load_command)) return 0;
+        if (c->cmd == LC_DYLD_CHAINED_FIXUPS) {
+            uint32_t dataoff = 0, datasize = 0;
+            memcpy(&dataoff, (const uint8_t *)c + 8, 4);
+            memcpy(&datasize, (const uint8_t *)c + 12, 4);
+            if (datasize > 64u * 1024u * 1024u) return 0;
+            fix = base + dataoff;
+            fixSize = datasize;
+            break;
+        }
+        off += c->cmdsize;
+    }
+    if (!fix || fixSize < 28) return 0;
+    uint32_t version = 0, imports_off = 0, symbols_off = 0, imports_count = 0;
+    uint32_t imports_format = 0, symbols_format = 0;
+    memcpy(&version, fix + 0, 4);
+    memcpy(&imports_off, fix + 8, 4);
+    memcpy(&symbols_off, fix + 12, 4);
+    memcpy(&imports_count, fix + 16, 4);
+    memcpy(&imports_format, fix + 20, 4);
+    memcpy(&symbols_format, fix + 24, 4);
+    if (version != 0 || symbols_format != 0) return 0;   // 압축(lzma/zlib) 이름 표는 해석하지 않는다
+    uint32_t entSize = (imports_format == 1) ? 4u : (imports_format == 2 ? 8u : (imports_format == 3 ? 16u : 0u));
+    if (entSize == 0 || imports_count == 0 || imports_count > 200000u) return 0;
+    if ((uint64_t)imports_off + (uint64_t)imports_count * entSize > (uint64_t)fixSize) return 0;
+    if (symbols_off >= fixSize) return 0;
+    if (known) *known = YES;
+
+    uint32_t full = (nSpec >= 32) ? 0xffffffffu : ((1u << nSpec) - 1u);
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < imports_count && mask != full; i++) {
+        const uint8_t *e = fix + imports_off + (size_t)i * entSize;
+        uint32_t nameOff = 0;
+        if (imports_format == 1) {
+            uint32_t v; memcpy(&v, e, 4); nameOff = v >> 9;
+        } else if (imports_format == 2) {
+            uint32_t v; memcpy(&v, e, 4); nameOff = (v >> 9) & 0x7FFFFFu;
+        } else {
+            uint64_t v; memcpy(&v, e, 8); nameOff = (uint32_t)(v >> 32);
+        }
+        uint64_t no = (uint64_t)symbols_off + nameOff;
+        if (no >= fixSize) continue;
+        const char *nm = (const char *)(fix + no);
+        size_t remain = (size_t)(fixSize - no);
+        size_t len = 0;
+        while (len < remain && nm[len] != '\0') len++;
+        if (len == 0 || len >= remain) continue;      // 널 종료가 범위 밖이면 건너뜀
+        const char *sym = (nm[0] == '_') ? nm + 1 : nm;
+        for (int e2 = 0; e2 < nSpec && e2 < 32; e2++) {
+            if (mask & (1u << e2)) continue;
+            if (strcmp(sym, specs[e2].symName) == 0) mask |= (1u << e2);
+        }
+    }
+    return mask;
+}
+
 // 슬롯 값이 (a) 라이브러리에서 dlsym 한 주소와 같거나 (b) dladdr 로 보면 그 라이브러리의
 // 같은 이름 심볼이면 그 슬롯을 우리 함수로 바꾼다. (b)는 주소 비교가 빗나가도 잡아 준다.
 // 처음 만난 원본 주소는 realOut 으로 돌려준다(그 이미지가 실제로 부르던 함수).
@@ -2085,6 +2163,10 @@ static int vn_rebind_image_batch(const struct mach_header_64 *mh, vn_rebind_spec
     }
     if (!anyActive) return 0;
 
+    // (final-fast) 이 이미지가 실제로 import 하는 심볼 비트마스크(표를 못 읽으면 importsKnown=NO).
+    BOOL importsKnown = NO;
+    uint32_t importMask = vn_image_import_mask(mh, specs, nSpec, &importsKnown);
+
     int rebound = 0;
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
         const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
@@ -2125,10 +2207,12 @@ static int vn_rebind_image_batch(const struct mach_header_64 *mh, vn_rebind_spec
             }
             // 2차(주소가 빗나간 심볼이 있을 때만): 칸마다 dladdr 1회, 이름·라이브러리 대조.
             //   1차에서 하나도 못 찾은 심볼만 이름으로 찾는다(찾기 시작하면 그 심볼의 추가 슬롯도 계속 누적).
+            //   (final-fast) 이 이미지가 import 하지 않는 심볼은 __got 에 슬롯 자체가 없으므로 이름 대조를 건너뛴다.
             BOOL needName[VN_REBIND_MAX_SPECS];
             int pending = 0;
             for (int e = 0; e < nSpec; e++) {
                 needName[e] = (active[e] && hits[e] == 0);
+                if (needName[e] && importsKnown && !(importMask & (1u << e))) needName[e] = NO;
                 if (needName[e]) pending++;
             }
             if (pending > 0 && baseName && baseName[0]) {
