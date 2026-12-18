@@ -44,6 +44,11 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 
+// iOS SDK 는 mach/mach_vm.h 헤더를 막아두므로 필요한 함수를 직접 선언한다(libSystem 에 내보내짐).
+extern kern_return_t mach_vm_region(vm_map_t target_task, mach_vm_address_t *address, mach_vm_size_t *size,
+                                   vm_region_flavor_t flavor, vm_region_info_t info,
+                                   mach_msg_type_number_t *infoCnt, mach_port_t *object_name);
+
 #pragma mark - 상수
 
 static NSString *const kLVGuardKey = @"linevanish.unsend.guard";
@@ -188,6 +193,10 @@ static void LVSetGuard(BOOL on) {
 }
 
 #pragma mark - 취소된 메시지 영구 저장 (linevanish.unsent.ids.v1, 최대 2000건)
+
+static id LVVal(id obj, NSString *key);
+static id LVMsgChatObject(id obj);
+static void LVRefreshVisibleChatCells(void);
 
 static pthread_mutex_t gLvUnsentLock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSDictionary *> *gLvUnsentEntries = nil;
@@ -1211,7 +1220,7 @@ static UILabel *LVBadgeMake(UIView *container) {
 }
 
 static UIView *LVFindMessageStatusView(id cell, UIView *container) {
-    UIView *sv = LVIvarObject(cell, @"messageStatusView");
+    UIView *sv = LVIvarObject(cell, "messageStatusView");
     if ([sv isKindOfClass:[UIView class]] && sv.bounds.size.width > 1.0) return sv;
     UIView *queue[128];
     int tail = 0;
@@ -1269,7 +1278,7 @@ static void LVBadgeUpdateOnCell(id cell) {
     NSString *idStr = nil;
     long long ts = 0;
     id msgObj = nil;
-    id vm = LVIvarObject(cell, @"messageViewModel");
+    id vm = LVIvarObject(cell, "messageViewModel");
     if (vm) {
         @try {
             void *mp = NULL;
