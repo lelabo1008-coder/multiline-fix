@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
-            -miphoneos-version.min=15.0 -framework Foundation -framework UIKit \
+            -miphoneos-version-min=15.0 -framework Foundation -framework UIKit \
             -o Vanish.dylib Vanish.m
       - uses: actions/upload-artifact@v4
         with:
