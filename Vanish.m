@@ -301,19 +301,28 @@ static void VNCollapseAdViews(void) {
 
 #pragma mark - 2) 삭제된 메시지 읽기 투영 (SQLite GOT 리바인딩)
 
-// sqlite3 최소 선언 (헤더/라이브러리 링크 없이 ABI 만 맞춘다)
+// 카카오톡은 시스템 libsqlite3 가 아니라 번들 SQLCipher 를 쓴다.
+//   · 앱 본문  → Frameworks/SQLCipher.framework/SQLCipher
+//   · GRDB     → Frameworks/GRDBSQLCipher.framework/GRDBSQLCipher
+// 따라서 "진짜 함수" 주소는 각 라이브러리 핸들에서 dlsym 으로 얻고,
+// 그 주소와 일치하는 GOT 슬롯만 우리 함수로 바꾼다(라이브러리별 lane).
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 
-static int (*vn_p_prepare)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **) = NULL;
-static int (*vn_p_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **) = NULL;
-static int (*vn_p_prepare_v3)(sqlite3 *, const char *, int, unsigned int,
-                              sqlite3_stmt **, const char **) = NULL;
-static int (*vn_p_bind_int64)(sqlite3_stmt *, int, long long) = NULL;
-static long long vn_last_bind_value = 0;   // 진단용(마지막 바인드 값)
-static long long (*vn_p_column_int64)(sqlite3_stmt *, int) = NULL;
-static const char *(*vn_p_sql)(sqlite3_stmt *) = NULL;
-static const char *(*vn_p_column_name)(sqlite3_stmt *, int) = NULL;
+typedef struct {
+    void *handle;
+    const char *libName;
+    int (*prepare)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+    int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+    int (*prepare_v3)(sqlite3 *, const char *, int, unsigned int, sqlite3_stmt **, const char **);
+    int (*bind_int64)(sqlite3_stmt *, int, long long);
+    long long (*column_int64)(sqlite3_stmt *, int);
+    const char *(*sql)(sqlite3_stmt *);
+    const char *(*column_name)(sqlite3_stmt *, int);
+} vn_lane;
+
+static vn_lane vnLaneGRDB;
+static vn_lane vnLaneMain;
 
 static BOOL vnProjectionEnabled = YES;
 static int vnPrepareRewrites = 0;
@@ -361,10 +370,7 @@ static BOOL vn_sql_is_select(const char *s, size_t n) {
     return NO;
 }
 
-// 메시지 테이블을 읽는 SELECT 인지.
-//   · SELECT/WITH 로 시작하고
-//   · 본문에 "message"(Message / OpenChatMessage / message …) 가 있고
-//   · type 컬럼을 쓰는 쿼리
+// 메시지 테이블을 읽는 SELECT 인지 (SELECT/WITH 로 시작 + 본문에 message 테이블)
 static BOOL vn_sql_is_message_read(const char *sql) {
     if (!sql) return NO;
     size_t n = strlen(sql);
@@ -446,7 +452,6 @@ static int vn_mask_param_index(const char *sql) {
             j++;
             while (j < n && isspace((unsigned char)sql[j])) j++;
             if (j >= n || sql[j] != '?') continue;
-            // 여기까지의 '?' 개수를 센다(문자열 리터럴은 무시)
             int idx = 0;
             BOOL inStr = NO;
             char quote = 0;
@@ -466,13 +471,13 @@ static int vn_mask_param_index(const char *sql) {
     return 0;
 }
 
-static const char *vn_stmt_sql(sqlite3_stmt *stmt) {
-    if (!stmt || !vn_p_sql) return NULL;
-    return vn_p_sql(stmt);
+static const char *vn_stmt_sql(vn_lane *L, sqlite3_stmt *stmt) {
+    if (!stmt || !L || !L->sql) return NULL;
+    return L->sql(stmt);
 }
 
 // kind: 0 = sqlite3_prepare, 1 = sqlite3_prepare_v2, 2 = sqlite3_prepare_v3
-static int vn_prepare_impl(int kind, sqlite3 *db, const char *zSql, int nByte,
+static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, int nByte,
                            unsigned int flags, sqlite3_stmt **ppStmt, const char **pzTail) {
     char *tmp = NULL;
     int newLen = 0;
@@ -489,26 +494,26 @@ static int vn_prepare_impl(int kind, sqlite3 *db, const char *zSql, int nByte,
                 use = tmp;
                 useLen = newLen;
                 int k = __atomic_fetch_add(&vnPrepareRewrites, 1, __ATOMIC_RELAXED);
-                if (k < 6) {
-                    NSLog(@"[Vanish][SQL] delete-filter neutralized: %.160s", tmp);
-                }
+                if (k < 6) NSLog(@"[Vanish][SQL] delete-filter neutralized: %.160s", tmp);
             }
         }
         // 진단: 메시지 SELECT 에 type & 가 있는데 우리 패턴과 달랐던 경우
-        if (!tmp && n > 0 && n < (1u << 20) && vnPrepareLogs < 4 &&
+        if (!tmp && n > 0 && n < (1u << 20) && __atomic_load_n(&vnPrepareLogs, __ATOMIC_RELAXED) < 4 &&
             vn_has_ci(zSql, n, "type &") && vn_sql_is_message_read(zSql)) {
-            vnPrepareLogs++;
+            __atomic_fetch_add(&vnPrepareLogs, 1, __ATOMIC_RELAXED);
             NSLog(@"[Vanish][SQL] unrewritten type-filter: %.200s", zSql);
         }
     }
 
-    int rc;
-    if (kind == 2 && vn_p_prepare_v3) {
-        rc = vn_p_prepare_v3(db, use, useLen, flags, ppStmt, pzTail);
-    } else if (kind == 0 && vn_p_prepare) {
-        rc = vn_p_prepare(db, use, useLen, ppStmt, pzTail);
-    } else {
-        rc = vn_p_prepare_v2(db, use, useLen, ppStmt, pzTail);
+    int rc = 0;
+    if (kind == 2 && L->prepare_v3) {
+        rc = L->prepare_v3(db, use, useLen, flags, ppStmt, pzTail);
+    } else if (kind == 0 && L->prepare) {
+        rc = L->prepare(db, use, useLen, ppStmt, pzTail);
+    } else if (L->prepare_v2) {
+        rc = L->prepare_v2(db, use, useLen, ppStmt, pzTail);
+    } else if (L->prepare_v3) {
+        rc = L->prepare_v3(db, use, useLen, flags, ppStmt, pzTail);
     }
 
     if (tmp) {
@@ -519,61 +524,70 @@ static int vn_prepare_impl(int kind, sqlite3 *db, const char *zSql, int nByte,
         }
         free(tmp);
     }
-    (void)vnPrepareLogs;
     return rc;
 }
 
-static int vn_prepare(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt,
-                      const char **pzTail) {
-    return vn_prepare_impl(0, db, zSql, nByte, 0, ppStmt, pzTail);
-}
-
-static int vn_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt,
-                         const char **pzTail) {
-    return vn_prepare_impl(1, db, zSql, nByte, 0, ppStmt, pzTail);
-}
-
-static int vn_prepare_v3(sqlite3 *db, const char *zSql, int nByte, unsigned int prepFlags,
-                         sqlite3_stmt **ppStmt, const char **pzTail) {
-    return vn_prepare_impl(2, db, zSql, nByte, prepFlags, ppStmt, pzTail);
-}
-
-static int vn_bind_int64(sqlite3_stmt *stmt, int idx, long long value) {
+static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value) {
+    if (!L->bind_int64) return 0;
     if (value == 0x4000 && vnProjectionEnabled && stmt) {
-        const char *sql = vn_stmt_sql(stmt);
+        const char *sql = vn_stmt_sql(L, stmt);
         if (sql && vn_sql_is_message_read(sql)) {
             int maskIdx = vn_mask_param_index(sql);
             if (maskIdx > 0 && maskIdx == idx) {
                 int k = __atomic_fetch_add(&vnBindNeutralized, 1, __ATOMIC_RELAXED);
                 if (k < 4) NSLog(@"[Vanish][SQL] deletedMask bind #%d 16384 -> 0", idx);
-                return vn_p_bind_int64(stmt, idx, 0);
+                return L->bind_int64(stmt, idx, 0);
             }
         }
     }
-    vn_last_bind_value = value;
-    return vn_p_bind_int64(stmt, idx, value);
+    return L->bind_int64(stmt, idx, value);
 }
 
-static long long vn_column_int64(sqlite3_stmt *stmt, int iCol) {
-    long long v = vn_p_column_int64(stmt, iCol);
+static long long vn_column_impl(vn_lane *L, sqlite3_stmt *stmt, int iCol) {
+    if (!L->column_int64) return 0;
+    long long v = L->column_int64(stmt, iCol);
     if (!vnProjectionEnabled || !stmt) return v;
     if ((v & 0x4000LL) == 0) return v;
     long long base = v & ~0x4000LL;      // 0x8000(illegalBlinded)은 그대로 둔다
     if (base <= 0 || base >= 0x4000) return v;
-    const char *cn = vn_p_column_name ? vn_p_column_name(stmt, iCol) : NULL;
+    const char *cn = L->column_name ? L->column_name(stmt, iCol) : NULL;
     if (!cn || strcmp(cn, "type") != 0) return v;
-    const char *sql = vn_stmt_sql(stmt);
+    const char *sql = vn_stmt_sql(L, stmt);
     if (!sql || !vn_sql_is_message_read(sql)) return v;
     int k = __atomic_fetch_add(&vnColumnMasked, 1, __ATOMIC_RELAXED);
     if (k < 6) NSLog(@"[Vanish][SQL] type %lld -> %lld (col %d)", v, base, iCol);
     return base;
 }
 
+// 라이브러리(lane)별 훅 함수 — GOT 슬롯마다 서로 다른 원본을 불러야 하므로 2벌을 만든다.
+#define VN_LANE_HOOKS(tag, lane)                                                                   \
+static int vn_##tag##_prepare(sqlite3 *db, const char *z, int n, sqlite3_stmt **pp,               \
+                              const char **pt) {                                                   \
+    return vn_prepare_impl(&lane, 0, db, z, n, 0, pp, pt);                                         \
+}                                                                                                  \
+static int vn_##tag##_prepare_v2(sqlite3 *db, const char *z, int n, sqlite3_stmt **pp,            \
+                                 const char **pt) {                                                \
+    return vn_prepare_impl(&lane, 1, db, z, n, 0, pp, pt);                                         \
+}                                                                                                  \
+static int vn_##tag##_prepare_v3(sqlite3 *db, const char *z, int n, unsigned int fl,              \
+                                 sqlite3_stmt **pp, const char **pt) {                             \
+    return vn_prepare_impl(&lane, 2, db, z, n, fl, pp, pt);                                        \
+}                                                                                                  \
+static int vn_##tag##_bind_int64(sqlite3_stmt *st, int i, long long v) {                           \
+    return vn_bind_impl(&lane, st, i, v);                                                          \
+}                                                                                                  \
+static long long vn_##tag##_column_int64(sqlite3_stmt *st, int i) {                                \
+    return vn_column_impl(&lane, st, i);                                                           \
+}
+
+VN_LANE_HOOKS(grdb, vnLaneGRDB)
+VN_LANE_HOOKS(main, vnLaneMain)
+
 #pragma mark 2-b) Mach-O 심볼 포인터(GOT) 리바인딩
 
 static BOOL vn_section_is_pointer_table(const char *name) {
     static const char *names[] = {
-        "__got", "__auth_got", "__nl_symbol_ptr", "__la_symbol_ptr", "__auth_ptr", "__data"
+        "__got", "__auth_got", "__nl_symbol_ptr", "__la_symbol_ptr", "__auth_ptr"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i]) == 0) return YES;
@@ -582,17 +596,16 @@ static BOOL vn_section_is_pointer_table(const char *name) {
 }
 
 static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symName,
-                              void *replacement, void *realAddr) {
+                              void *replacement, void *realAddr, int isConstProtect) {
     if (!mh || !replacement || !realAddr) return 0;
     const uint8_t *base = (const uint8_t *)mh;
     int rebound = 0;
-    const struct load_command *lc = (const struct load_command *)(base + sizeof(struct mach_header_64));
     uintptr_t textVmaddr = 0;
     BOOL haveText = NO;
 
-    // __TEXT vmaddr 먼저
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
-        const struct load_command *c = (const struct load_command *)((const uint8_t *)lc + off);
+        const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
+        off += c->cmdsize;
         if (c->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)c;
             if (strncmp(seg->segname, "__TEXT", 16) == 0) {
@@ -601,18 +614,18 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
                 break;
             }
         }
-        off += c->cmdsize;
     }
     if (!haveText) return 0;
 
     uintptr_t realMasked = (uintptr_t)realAddr & 0x0000FFFFFFFFFFFFULL;
 
     for (uint32_t i = 0, off = 0; i < mh->ncmds; i++) {
-        const struct load_command *c = (const struct load_command *)((const uint8_t *)lc + off);
+        const struct load_command *c = (const struct load_command *)(base + sizeof(struct mach_header_64) + off);
         off += c->cmdsize;
         if (c->cmd != LC_SEGMENT_64) continue;
         const struct segment_command_64 *seg = (const struct segment_command_64 *)c;
-        BOOL isConst = (strncmp(seg->segname, "__DATA_CONST", 16) == 0 ||
+        BOOL isConst = isConstProtect &&
+                       (strncmp(seg->segname, "__DATA_CONST", 16) == 0 ||
                         strncmp(seg->segname, "__AUTH_CONST", 16) == 0);
         const struct section_64 *sec = (const struct section_64 *)((const uint8_t *)seg +
                                                                    sizeof(struct segment_command_64));
@@ -622,28 +635,25 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
             sname[16] = '\0';
             if (!vn_section_is_pointer_table(sname)) continue;
             if (sec->size < 8) continue;
-            // __data 는 포인터 표가 아니므로 굳이 훑지 않는다(오탐 방지)
-            if (strcmp(sname, "__data") == 0) continue;
 
             uintptr_t start = (uintptr_t)base + ((uintptr_t)sec->addr - textVmaddr);
             size_t count = (size_t)(sec->size / 8);
             BOOL didProtect = NO;
+            vm_size_t pageSize = vm_page_size;
+            vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
+            vm_address_t pgEnd = ((vm_address_t)start + (vm_address_t)sec->size + pageSize - 1) &
+                                 ~((vm_address_t)pageSize - 1);
             for (size_t k = 0; k < count; k++) {
                 uintptr_t *slot = (uintptr_t *)(start + k * 8);
                 uintptr_t cur = 0;
                 memcpy(&cur, slot, sizeof(cur));
-                BOOL hit = (cur == (uintptr_t)realAddr) ||
-                           ((cur & 0x0000FFFFFFFFFFFFULL) == realMasked);
-                if (!hit) continue;
+                if (!(cur == (uintptr_t)realAddr ||
+                      (cur & 0x0000FFFFFFFFFFFFULL) == realMasked)) continue;
                 if (isConst && !didProtect) {
-                    vm_size_t pageSize = vm_page_size;
-                    vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
-                    vm_address_t end = ((vm_address_t)start + sec->size + pageSize - 1) &
-                                       ~((vm_address_t)pageSize - 1);
-                    kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(end - pg),
+                    kern_return_t kr = vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg),
                                                   FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
                     if (kr != KERN_SUCCESS) {
-                        NSLog(@"[Vanish][SQL] mprotect fail %s/%s kr=%d", seg->segname, sname, kr);
+                        NSLog(@"[Vanish][SQL] vm_protect fail %s/%s kr=%d", seg->segname, sname, kr);
                         break;
                     }
                     didProtect = YES;
@@ -653,11 +663,7 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
                 rebound++;
             }
             if (didProtect) {
-                vm_size_t pageSize = vm_page_size;
-                vm_address_t pg = (vm_address_t)start & ~((vm_address_t)pageSize - 1);
-                vm_address_t end = ((vm_address_t)start + sec->size + pageSize - 1) &
-                                   ~((vm_address_t)pageSize - 1);
-                vm_protect(mach_task_self(), pg, (vm_size_t)(end - pg), FALSE, VM_PROT_READ);
+                vm_protect(mach_task_self(), pg, (vm_size_t)(pgEnd - pg), FALSE, VM_PROT_READ);
             }
         }
     }
@@ -667,56 +673,87 @@ static int vn_rebind_in_image(const struct mach_header_64 *mh, const char *symNa
     return rebound;
 }
 
-static void VNInstallSQLHooks(void) {
-    vn_p_prepare       = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
-                          dlsym(RTLD_DEFAULT, "sqlite3_prepare");
-    vn_p_prepare_v2    = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
-                          dlsym(RTLD_DEFAULT, "sqlite3_prepare_v2");
-    vn_p_prepare_v3    = (int (*)(sqlite3 *, const char *, int, unsigned int, sqlite3_stmt **, const char **))
-                          dlsym(RTLD_DEFAULT, "sqlite3_prepare_v3");
-    vn_p_bind_int64    = (int (*)(sqlite3_stmt *, int, long long))
-                          dlsym(RTLD_DEFAULT, "sqlite3_bind_int64");
-    vn_p_column_int64  = (long long (*)(sqlite3_stmt *, int))
-                          dlsym(RTLD_DEFAULT, "sqlite3_column_int64");
-    vn_p_sql           = (const char *(*)(sqlite3_stmt *))dlsym(RTLD_DEFAULT, "sqlite3_sql");
-    vn_p_column_name   = (const char *(*)(sqlite3_stmt *, int))dlsym(RTLD_DEFAULT, "sqlite3_column_name");
-
-    if (!vn_p_prepare_v2 || !vn_p_prepare_v3 || !vn_p_column_int64 || !vn_p_sql ||
-        !vn_p_column_name) {
-        NSLog(@"[Vanish][SQL] hooks unavailable (sqlite3 symbols missing) — projection off");
-        vnProjectionEnabled = NO;
-        return;
+static BOOL vn_lane_load(vn_lane *L, const char *imagePath) {
+    if (!L || !imagePath) return NO;
+    memset(L, 0, sizeof(*L));
+    L->libName = imagePath;
+    // 이미 로드된 이미지의 핸들만 얻는다(새로 dlopen 하지 않는다).
+    L->handle = dlopen(imagePath, RTLD_NOLOAD | RTLD_NOW);
+    if (!L->handle) {
+        NSLog(@"[Vanish][SQL] dlopen(NOLOAD) fail: %s", imagePath);
+        return NO;
     }
+    L->prepare      = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
+                      dlsym(L->handle, "sqlite3_prepare");
+    L->prepare_v2   = (int (*)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **))
+                      dlsym(L->handle, "sqlite3_prepare_v2");
+    L->prepare_v3   = (int (*)(sqlite3 *, const char *, int, unsigned int, sqlite3_stmt **, const char **))
+                      dlsym(L->handle, "sqlite3_prepare_v3");
+    L->bind_int64   = (int (*)(sqlite3_stmt *, int, long long))
+                      dlsym(L->handle, "sqlite3_bind_int64");
+    L->column_int64 = (long long (*)(sqlite3_stmt *, int))
+                      dlsym(L->handle, "sqlite3_column_int64");
+    L->sql          = (const char *(*)(sqlite3_stmt *))dlsym(L->handle, "sqlite3_sql");
+    L->column_name  = (const char *(*)(sqlite3_stmt *, int))dlsym(L->handle, "sqlite3_column_name");
+    NSLog(@"[Vanish][SQL] lane %s — prepare_v3=%d bind_int64=%d column_int64=%d sql=%d colname=%d",
+          imagePath, L->prepare_v3 != NULL, L->bind_int64 != NULL, L->column_int64 != NULL,
+          L->sql != NULL, L->column_name != NULL);
+    return (L->prepare_v2 || L->prepare_v3) && L->column_int64 && L->sql && L->column_name;
+}
 
+static void vn_lane_rebind(vn_lane *L, const struct mach_header_64 *mh,
+                           void *hookPrepare, void *hookV2, void *hookV3,
+                           void *hookBind, void *hookColumn) {
+    if (!L || !mh) return;
+    if (L->prepare_v2) vn_rebind_in_image(mh, "sqlite3_prepare_v2", hookV2, (void *)L->prepare_v2, 1);
+    if (L->prepare_v3) vn_rebind_in_image(mh, "sqlite3_prepare_v3", hookV3, (void *)L->prepare_v3, 1);
+    if (L->prepare)    vn_rebind_in_image(mh, "sqlite3_prepare", hookPrepare, (void *)L->prepare, 1);
+    if (L->bind_int64) vn_rebind_in_image(mh, "sqlite3_bind_int64", hookBind, (void *)L->bind_int64, 1);
+    if (L->column_int64)
+        vn_rebind_in_image(mh, "sqlite3_column_int64", hookColumn, (void *)L->column_int64, 1);
+}
+
+static void VNInstallSQLHooks(void) {
     uint32_t total = _dyld_image_count();
-    int images = 0;
+    const char *pathGRDBSQLCipher = NULL;   // GRDB 가 쓰는 SQLite
+    const char *pathSQLCipher = NULL;       // 앱 본문이 쓰는 SQLite
+    const struct mach_header *hdrGRDB = NULL;
+    const struct mach_header *hdrMain = NULL;
+
     for (uint32_t i = 0; i < total; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
-        BOOL isMain = (i == 0);
-        BOOL isGRDB = (strstr(name, "GRDB") != NULL);
-        if (!isMain && !isGRDB) continue;
         const struct mach_header *h = _dyld_get_image_header(i);
-        if (!h || h->magic != MH_MAGIC_64) continue;
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)h;
-        images++;
-
-        if (vn_p_prepare_v2)
-            vn_rebind_in_image(mh, "sqlite3_prepare_v2", (void *)vn_prepare_v2,
-                               (void *)vn_p_prepare_v2);
-        if (vn_p_prepare_v3)
-            vn_rebind_in_image(mh, "sqlite3_prepare_v3", (void *)vn_prepare_v3,
-                               (void *)vn_p_prepare_v3);
-        if (vn_p_prepare)
-            vn_rebind_in_image(mh, "sqlite3_prepare", (void *)vn_prepare, (void *)vn_p_prepare);
-        if (vn_p_bind_int64)
-            vn_rebind_in_image(mh, "sqlite3_bind_int64", (void *)vn_bind_int64,
-                               (void *)vn_p_bind_int64);
-        vn_rebind_in_image(mh, "sqlite3_column_int64", (void *)vn_column_int64,
-                           (void *)vn_p_column_int64);
+        if (strstr(name, "GRDBSQLCipher.framework")) {
+            pathGRDBSQLCipher = name;
+        } else if (strstr(name, "/SQLCipher.framework/SQLCipher")) {
+            pathSQLCipher = name;
+        } else if (strstr(name, "GRDB.framework/GRDB")) {
+            hdrGRDB = h;
+        } else if (i == 0) {
+            hdrMain = h;
+        }
     }
-    NSLog(@"[Vanish][SQL] projection %@ — images %d (main/GRDB)",
-          vnProjectionEnabled ? @"on" : @"off", images);
+    if (!hdrMain) hdrMain = _dyld_get_image_header(0);
+
+    BOOL okGRDB = (hdrGRDB && pathGRDBSQLCipher) ? vn_lane_load(&vnLaneGRDB, pathGRDBSQLCipher) : NO;
+    BOOL okMain = pathSQLCipher ? vn_lane_load(&vnLaneMain, pathSQLCipher) : NO;
+
+    if (okGRDB && hdrGRDB && hdrGRDB->magic == MH_MAGIC_64) {
+        vn_lane_rebind(&vnLaneGRDB, (const struct mach_header_64 *)hdrGRDB,
+                       (void *)vn_grdb_prepare, (void *)vn_grdb_prepare_v2,
+                       (void *)vn_grdb_prepare_v3, (void *)vn_grdb_bind_int64,
+                       (void *)vn_grdb_column_int64);
+    }
+    if (okMain && hdrMain && hdrMain->magic == MH_MAGIC_64) {
+        vn_lane_rebind(&vnLaneMain, (const struct mach_header_64 *)hdrMain,
+                       (void *)vn_main_prepare, (void *)vn_main_prepare_v2,
+                       (void *)vn_main_prepare_v3, (void *)vn_main_bind_int64,
+                       (void *)vn_main_column_int64);
+    }
+    NSLog(@"[Vanish][SQL] projection %@ — GRDB %@ / main %@",
+          vnProjectionEnabled ? @"on" : @"off",
+          okGRDB ? @"hooked" : @"skipped", okMain ? @"hooked" : @"skipped");
 }
 
 #pragma mark - 3) 설정 화면
