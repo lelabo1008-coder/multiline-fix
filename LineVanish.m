@@ -1,13 +1,13 @@
 //
-//  LineVanish.m — LINE 26.20.0용 "보내기 취소(unsend)" 진단 + 차단 가드 + [취소됨] 표시 (LineVanish v3)
-//  v3: (1) 셀의 messageViewModel 은 Swift weak 프로토콜 existential(16B) 이라 v2 의 직접 포인터 읽기로는
-//          nil 이었다 → swift_unknownObjectWeakLoadStrong(dlsym) 으로 실제 뷰모델 객체를 꺼내고,
-//          그 안의 weak `message`(offset 16) 에서 ManagedMessage(id/ts) 를 추출해 [취소됨] 배지를 100% 표시.
-//      (2) 수신측 보내기 취소는 LINE 이 ctype=101(0x65, UNSEND placeholder) ManagedMessage 를 새로 insert 한 뒤
-//          deleteMessages 에서 deleteObject: 를 부른다(hasTemporaryID=id 가 '_' 로 시작 && sendStatus==1 일 때만
-//          setContentType:101 이고 그 외는 deleteObject). placeholder 는 본문이 없어( text="" ) LINE UI 가 그리지
-//          않으므로, GUARD-SKIP 후 ctype 101 → 0(TEXT) + text="[취소됨]" 로 바꿔 말풍선으로 보이게 한다.
-//          또 실제 내용이 있는 메시지를 101 로 바꾸는 setContentType: 호출은 가드 ON 일 때 차단한다.
+//  LineVanish.m — LINE 26.20.0용 "보내기 취소(unsend)" 진단 + 차단 가드 + [취소됨] 표시 (LineVanish v4)
+//  v4: v3 의 사진 전송/터치 즉시 크래시 원인 제거.
+//      v3 는 셀의 Swift weak 포인터를 swift_unknownObjectWeakLoadStrong(dlsym) 으로 직접 로드하고
+//      ChatMessageViewModel 의 Swift 전용 필드(timestamp/messageIdentifier)를 오프셋으로 직접 읽었는데,
+//      이 읽기는 Swift 메타데이터/weak 저장 슬롯에 대한 잘못된 ABI·포인터 역참조라 사진 셀에서 EXC_BAD_ACCESS 로 즉사했다.
+//      v4 는 Swift 약참조 호출·raw ivar/포인터 역참조를 전부 삭제하고, UIKit 공개 API(–indexPathForCell:,
+//      dataSource 의 –itemIdentifierForIndexPath:/–snapshot) 와 respondsToSelector 로 검증한 ObjC 셀렉터만 호출한다.
+//      ManagedMessage -setContentType: 스위즐 훅도 제거(동적 CoreData 접근자 시그니처 위험 제거; KVC setValue:forKey: 만 사용).
+//      ctype=101(UNSEND placeholder)은 KVC 로 text="[취소됨]" · contentType=0 변환만 수행한다.
 //
 //  · 라인 패치 전용 dylib. MultiLineFix.m(키체인·URL 스킴)과는 별개 파일이며 서로 건드리지 않는다.
 //  · LINE 계열 번들(jp.naver.line*)에서만 동작한다.
@@ -61,7 +61,7 @@ extern kern_return_t mach_vm_region(vm_map_t target_task, mach_vm_address_t *add
 #pragma mark - 상수
 
 static NSString *const kLVGuardKey = @"linevanish.unsend.guard";
-static NSString *const kLVVersion  = @"LineVanish v3";
+static NSString *const kLVVersion  = @"LineVanish v4";
 static NSString *const kLVUnsentStoreKey = @"linevanish.unsent.ids.v1";
 static NSString *const kLVUnsentPrefix   = @"[취소됨] ";
 #define LV_DIAG_MAX 200
@@ -603,8 +603,6 @@ static IMP LVHookMethod(Class cls, SEL sel, IMP newIMP) {
 static void (*gLvOrigDeleteObject)(id, SEL, id) = NULL;
 static void (*gLvOrigDeleteObjects)(id, SEL, NSArray *) = NULL;
 static void (*gLvOrigPrepareForDeletion)(id, SEL) = NULL;
-static void (*gLvOrigSetContentType)(id, SEL, short) = NULL;   // v3: ManagedMessage -setContentType:
-static BOOL gLvSetContentTypeHooked = NO;
 static void (*gLvOrigChatPrepareForDeletion)(id, SEL) = NULL;
 static void (*gLvOrigDeleteAndAllMessages)(id, SEL) = NULL;
 static BOOL (*gLvOrigCanUnsendMessage)(id, SEL) = NULL;
@@ -704,8 +702,9 @@ static BOOL LVShouldBypassGuardForMessage(id msg) {
     return LVBurstBypass();
 }
 
-// v3: 수신측 보내기 취소 placeholder(ctype=101)는 LINE UI 가 그리지 않는다(v2 로그: text="", cm=nil).
-// GUARD-SKIP 으로 DB 에는 남겼으므로, 텍스트 말풍선(ctype 0)으로 바꿔 화면에 "[취소됨]" 이 보이게 한다.
+// v4: 수신측 보내기 취소 placeholder(ctype=101)는 LINE UI 가 그리지 않는다(v2 로그: text="", cm=nil).
+// GUARD-SKIP 으로 DB 에는 남겼으므로, KVC 로 text="[취소됨]" + contentType=0(TEXT) 으로 바꿔 말풍선으로 보이게 한다.
+// v4 는 ManagedMessage -setContentType: 스위즐을 하지 않는다(CoreData 동적 접근자 IMP 직접 호출 제거) — KVC setValue:forKey: 만 사용.
 static void LVConvertUnsentPlaceholderIfNeeded(id msg) {
     if (!msg) return;
     @try {
@@ -714,61 +713,13 @@ static void LVConvertUnsentPlaceholderIfNeeded(id msg) {
         if (ct != 101) return;
         NSString *tv = LVVal(msg, @"text");
         if (![tv isKindOfClass:[NSString class]]) tv = @"";
-        if (tv.length == 0 || [tv isEqualToString:kLVUnsentPrefix]) {
-            // v2 는 빈 텍스트에 "[취소됨] " 를 붙였지만 화면에 그려지지 않았다
+        if (tv.length == 0 || [tv isEqualToString:kLVUnsentPrefix] || [tv isEqualToString:@"[취소됨]"]) {
             [msg setValue:@"[취소됨]" forKey:@"text"];
         }
-        if (gLvOrigSetContentType) {
-            gLvOrigSetContentType(msg, NSSelectorFromString(@"setContentType:"), 0);
-            LVLogFormat(@"[LV][D] CTYPE-101-CONVERT oid=%@ → ctype=0 text=\"%@\"",
-                        LVOIDShort(msg), LVTrunc(LVVal(msg, @"text"), 60));
-        } else {
-            // setContentType 원본 IMP 가 없어도 KVC 로 시도
-            [msg setValue:@(0) forKey:@"contentType"];
-            LVLogFormat(@"[LV][D] CTYPE-101-CONVERT-KVC oid=%@ → ctype=0", LVOIDShort(msg));
-        }
-    } @catch (NSException *e) {}
-}
-
-// v3: 실제 내용이 있는 메시지를 101(취소됨 placeholder)로 바꾸는 호출은 가드 ON 일 때 막는다.
-// (deleteMessages 의 hasTemporaryID && sendStatus==1 분기에서 setContentType:101 을 쓰는 경우 대비)
-static void LVHookSetContentType(id self, SEL _cmd, short val) {
-    BOOL block = NO;
-    if (val == 101 && LVGuardOn() && !LVInLocalDeleteWindow()) {
-        @try {
-            long long old = 0;
-            id ov = LVVal(self, @"contentType");
-            if ([ov respondsToSelector:@selector(longLongValue)]) old = [ov longLongValue];
-            id tv = LVVal(self, @"text");
-            BOOL hasText = ([tv isKindOfClass:[NSString class]] && [(NSString *)tv length] > 0);
-            id cm = LVVal(self, @"contentMetadata");
-            BOOL hasCM = (cm != nil);
-            if (old != 101 && (old != 0 || hasText || hasCM)) {
-                block = YES;
-                LVLogFormat(@"[LV][D] CTYPE-BLOCK oid=%@ old=%lld hasText=%d hasCM=%d → 101 차단",
-                            LVOIDShort(self), old, hasText ? 1 : 0, hasCM ? 1 : 0);
-                LVMarkMessageUnsent(self);
-            }
-        } @catch (NSException *e) {}
-    }
-    if (block) return;
-    if (gLvOrigSetContentType) gLvOrigSetContentType(self, _cmd, val);
-}
-
-static void LVEnsureSetContentTypeHook(id msg) {
-    if (gLvSetContentTypeHooked || !msg) return;
-    @try {
-        Class cls = object_getClass(msg);
-        if (!cls) return;
-        SEL sel = NSSelectorFromString(@"setContentType:");
-        Method m = class_getInstanceMethod(cls, sel);
-        if (!m) return;
-        IMP cur = method_getImplementation(m);
-        if (cur == (IMP)LVHookSetContentType) { gLvSetContentTypeHooked = YES; return; }
-        gLvOrigSetContentType = (void (*)(id, SEL, short))cur;
-        method_setImplementation(m, (IMP)LVHookSetContentType);
-        gLvSetContentTypeHooked = YES;
-        LVLogFormat(@"[LV][I] CTYPE-HOOK installed cls=%@", NSStringFromClass(cls) ?: @"?");
+        // CoreData Integer16 속성 → KVC 가 적절한 setter 로 변환한다.
+        [msg setValue:@(0) forKey:@"contentType"];
+        LVLogFormat(@"[LV][D] CTYPE-101-CONVERT-KVC oid=%@ → ctype=0 text=\"%@\"",
+                    LVOIDShort(msg), LVTrunc(LVVal(msg, @"text"), 60));
     } @catch (NSException *e) {}
 }
 
@@ -776,7 +727,6 @@ static void LVHookDeleteObject(id self, SEL _cmd, id obj) {
     BOOL skip = NO;
     @try {
         if (LVIsManagedMessage(obj)) {
-            LVEnsureSetContentTypeHook(obj);
             LVLogFormat(@"[LV][D] HOOK-DELOBJ %@ main=%d", LVMsgSummary(obj), [NSThread isMainThread] ? 1 : 0);
             if (LVGuardOn()) {
                 if (LVInLocalDeleteWindow()) {
@@ -1204,126 +1154,43 @@ static void LVHookPostNotification(id self, SEL _cmd, NSNotification *note) {
     if (gLvOrigPostNotification) gLvOrigPostNotification(self, _cmd, note);
 }
 
-#pragma mark - 4-c) [취소됨] 셀 배지 (ChatBaseMessageCell layoutSubviews 훅)
+#pragma mark - 4-c) [취소됨] 셀 배지 (ChatBaseMessageCell layoutSubviews 훅) — v4 안전 구현
 
-static BOOL LVIsReadableAddr(const void *p) {
-    uintptr_t u = (uintptr_t)p;
-    if (u < 0x100000000ULL || (u & 7ULL) != 0) return NO;
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static uintptr_t keys[128];
-    static BOOL vals[128];
-    static int next = 0;
-    pthread_mutex_lock(&lock);
-    for (int i = 0; i < 128; i++) {
-        if (keys[i] == u) { BOOL r = vals[i]; pthread_mutex_unlock(&lock); return r; }
-    }
-    pthread_mutex_unlock(&lock);
-    mach_vm_address_t addr = (mach_vm_address_t)u;
-    mach_vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-                                      (vm_region_info_t)&info, &count, &obj);
-    BOOL ok = (kr == KERN_SUCCESS && (info.protection & VM_PROT_READ) != 0);
-    pthread_mutex_lock(&lock);
-    keys[next] = u; vals[next] = ok; next = (next + 1) & 127;
-    pthread_mutex_unlock(&lock);
-    return ok;
-}
+// v4: v3 에서 크래시를 낸 Swift weak 로더(swift_unknownObjectWeakLoadStrong)와
+//     ChatMessageViewModel Swift 전용 필드 오프셋 직접 읽기를 전부 제거했다.
+//     여기서는 UIKit 공개 API 와 respondsToSelector 로 확인한 ObjC 셀렉터만 호출한다.
+//       1) UICollectionView -indexPathForCell: (공개 API)
+//       2) collectionView.dataSource 가 diffable data source 면 -itemIdentifierForIndexPath: (공개 ObjC API)
+//       3) itemIdentifier 가 NSString/NSNumber 면 그대로, 그 외에는 [item description] 문자열로만 대조
+//     Swift 객체 내부를 직접 역참조하는 코드는 없다.
 
-static BOOL LVLooksLikeObjectPtr(const void *p) {
-    if (!LVIsReadableAddr(p)) return NO;
-    uintptr_t isa = 0;
-    memcpy(&isa, p, sizeof(isa));
-    if (!LVIsReadableAddr((const void *)isa)) return NO;
-    return YES;
-}
-
-static BOOL LVIvarOffset(id obj, const char *name, ptrdiff_t *outOff) {
-    if (!obj || !name) return NO;
+static BOOL LVUnsentMatchesToken(NSString *tok) {
+    if (![tok isKindOfClass:[NSString class]] || tok.length == 0) return NO;
     @try {
-        Class c = object_getClass(obj);
-        if (!c) return NO;
-        Ivar iv = class_getInstanceVariable(c, name);
-        if (!iv) return NO;
-        if (outOff) *outOff = ivar_getOffset(iv);
-        return YES;
-    } @catch (NSException *e) { return NO; }
+        if (LVUnsentHasId(tok)) return YES;
+        long long v = [tok longLongValue];
+        if (v > 100000000000LL && LVUnsentHasTs(v)) return YES;
+    } @catch (NSException *e) {}
+    return NO;
 }
 
-static id LVIvarObject(id obj, const char *name) {
-    ptrdiff_t off = 0;
-    if (!LVIvarOffset(obj, name, &off)) return nil;
-    void *p = NULL;
-    memcpy(&p, (const uint8_t *)(__bridge void *)obj + off, sizeof(void *));
-    if (!p || !LVLooksLikeObjectPtr(p)) return nil;
-    return (__bridge id)p;
-}
-
-static BOOL LVIvarRawPointer(id obj, const char *name, void **out) {
-    ptrdiff_t off = 0;
-    if (!LVIvarOffset(obj, name, &off)) return NO;
-    void *p = NULL;
-    memcpy(&p, (const uint8_t *)(__bridge void *)obj + off, sizeof(void *));
-    if (out) *out = p;
-    return YES;
-}
-
-static BOOL LVIvarInt64(id obj, const char *name, long long *out) {
-    ptrdiff_t off = 0;
-    if (!LVIvarOffset(obj, name, &off)) return NO;
-    long long v = 0;
-    memcpy(&v, (const uint8_t *)(__bridge void *)obj + off, sizeof(v));
-    if (out) *out = v;
-    return YES;
-}
-
-// ---- v3: Swift weak 참조 로더 ----------------------------------------------------------
-// 정적 분석(work_line2620): ChatBaseMessageCell.messageViewModel 은 offset 688, 크기 16B 의
-// Swift weak 프로토콜 existential 이다(0: weak 저장 슬롯, 8: witness/type). v2 처럼 슬롯을 그대로
-// 객체 포인터로 읽으면 nil 이 나온다. Swift 런타임의 swift_unknownObjectWeakLoadStrong 을 dlsym 으로
-// 불러 실제 객체를 꺼낸다. 꺼낸 객체는 +1 이므로 다 쓰면 swift_unknownObjectRelease 로 해제한다.
-typedef id (*LVWeakLoadStrongFn)(void *);
-typedef void (*LVWeakReleaseFn)(id);
-static LVWeakLoadStrongFn gLvWeakLoadStrong = NULL;
-static LVWeakReleaseFn gLvWeakRelease = NULL;
-
-static void LVLoadSwiftWeakRuntime(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        gLvWeakLoadStrong = (LVWeakLoadStrongFn)dlsym(RTLD_DEFAULT, "swift_unknownObjectWeakLoadStrong");
-        gLvWeakRelease = (LVWeakReleaseFn)dlsym(RTLD_DEFAULT, "swift_unknownObjectRelease");
-        if (!gLvWeakLoadStrong) {
-            void *h = dlopen("/usr/lib/swift/libswiftCore.dylib", RTLD_NOW | RTLD_GLOBAL);
-            if (h) {
-                gLvWeakLoadStrong = (LVWeakLoadStrongFn)dlsym(h, "swift_unknownObjectWeakLoadStrong");
-                gLvWeakRelease = (LVWeakReleaseFn)dlsym(h, "swift_unknownObjectRelease");
-            }
+static BOOL LVUnsentMatchesDescription(NSString *desc) {
+    if (![desc isKindOfClass:[NSString class]] || desc.length < 6) return NO;
+    LVUnsentLoadIfNeeded();
+    BOOL hit = NO;
+    pthread_mutex_lock(&gLvUnsentLock);
+    if (gLvUnsentIdSet) {
+        for (NSString *i in gLvUnsentIdSet) {
+            if (i.length >= 6 && [desc rangeOfString:i].location != NSNotFound) { hit = YES; break; }
         }
-    });
-}
-
-// weak 저장 슬롯 주소에서 객체 로드(+1). 실패면 nil
-static id LVWeakLoadStrongAt(void *slot) {
-    if (!slot) return nil;
-    LVLoadSwiftWeakRuntime();
-    if (!gLvWeakLoadStrong) return nil;
-    id obj = nil;
-    @try { obj = gLvWeakLoadStrong(slot); } @catch (NSException *e) { obj = nil; }
-    return obj;
-}
-
-static void LVWeakReleaseObj(id obj) {
-    if (!obj || !gLvWeakRelease) return;
-    @try { gLvWeakRelease(obj); } @catch (NSException *e) {}
-}
-
-// 객체의 ivar 슬롯 주소 (없으면 NULL)
-static void *LVIvarSlotAddress(id obj, const char *name) {
-    ptrdiff_t off = 0;
-    if (!LVIvarOffset(obj, name, &off)) return NULL;
-    return (void *)((uint8_t *)(__bridge void *)obj + off);
+    }
+    if (!hit && gLvUnsentTsSet) {
+        for (NSString *t in gLvUnsentTsSet) {
+            if (t.length >= 12 && [desc rangeOfString:t].location != NSNotFound) { hit = YES; break; }
+        }
+    }
+    pthread_mutex_unlock(&gLvUnsentLock);
+    return hit;
 }
 
 static UILabel *LVBadgeMake(UIView *container) {
@@ -1348,31 +1215,31 @@ static UILabel *LVBadgeMake(UIView *container) {
     return b;
 }
 
-static UIView *LVFindMessageStatusView(id cell, UIView *container) {
-    UIView *sv = LVIvarObject(cell, "messageStatusView");
-    if ([sv isKindOfClass:[UIView class]] && sv.bounds.size.width > 1.0) return sv;
-    UIView *queue[128];
+// 서브트리 BFS 로 상태(시간) 뷰를 찾는다 — raw ivar 읽기 없음.
+static UIView *LVFindMessageStatusView(UIView *container) {
+    if (!container) return nil;
+    UIView *queue[160];
     int tail = 0;
-    if (container) queue[tail++] = container;
-    for (int head = 0; head < tail && head < 128; head++) {
+    queue[tail++] = container;
+    for (int head = 0; head < tail && head < 160; head++) {
         UIView *v = queue[head];
         NSString *cn = NSStringFromClass([v class]) ?: @"";
         if ([cn rangeOfString:@"MessageStatus"].location != NSNotFound && v.bounds.size.width > 1.0) return v;
         NSArray<UIView *> *subs = v.subviews;
         NSUInteger n = subs.count < 16 ? subs.count : 16;
-        for (NSUInteger i = 0; i < n && tail < 128; i++) queue[tail++] = subs[i];
+        for (NSUInteger i = 0; i < n && tail < 160; i++) queue[tail++] = subs[i];
     }
     return nil;
 }
 
-static void LVBadgePlace(UIView *cell, UIView *container, UILabel *badge) {
+static void LVBadgePlace(UIView *container, UILabel *badge) {
     if (!container || !badge) return;
     const CGFloat bw = 54.0, bh = 18.0;
     CGFloat cw = container.bounds.size.width;
     CGFloat ch = container.bounds.size.height;
     CGFloat x = cw - bw - 8.0;
     CGFloat y = 6.0;
-    UIView *sv = LVFindMessageStatusView(cell, container);
+    UIView *sv = LVFindMessageStatusView(container);
     if (sv) {
         CGRect sr = [sv convertRect:sv.bounds toView:container];
         if (sr.size.width > 1.0 && sr.size.height > 1.0) {
@@ -1397,93 +1264,79 @@ static void LVBadgePlace(UIView *cell, UIView *container, UILabel *badge) {
 static void LVBadgeUpdateOnCell(id cell) {
     if (!cell) return;
     UIView *view = (UIView *)cell;
-    UIView *container = view;
-    if ([cell respondsToSelector:@selector(contentView)]) container = [(UICollectionViewCell *)cell contentView];
+    UIView *container = [cell respondsToSelector:@selector(contentView)] ? [(UICollectionViewCell *)cell contentView] : view;
     if (!container) return;
     NSString *cn = NSStringFromClass([cell class]) ?: @"";
     if ([cn rangeOfString:@"MessageCell"].location == NSNotFound) return;
 
     BOOL hit = NO;
-    NSString *idStr = nil;
-    long long ts = 0;
-    id msgObj = nil;
-    BOOL msgOwned = NO;   // weak load 로 +1 된 경우 해제 필요
-    id vm = nil;
-    BOOL vmOwned = NO;
-    NSString *vmClass = @"nil";
-    int vmWeak = -1;      // -1 슬롯 없음, 0 weak load 실패, 1 weak load 성공
-
-    // v3: ChatBaseMessageCell.messageViewModel (offset 688, 16B weak 프로토콜 existential)
-    void *vmSlot = LVIvarSlotAddress(cell, "messageViewModel");
-    if (vmSlot) {
-        vm = LVWeakLoadStrongAt(vmSlot);
-        if (vm) { vmOwned = YES; vmWeak = 1; }
-        else {
-            vmWeak = 0;
-            // v2 방식(슬롯을 그대로 객체 포인터로 읽기) 보조 시도
-            void *p = NULL;
-            memcpy(&p, vmSlot, sizeof(void *));
-            if (p && LVLooksLikeObjectPtr(p)) vm = (__bridge id)p;
+    NSString *logDetail = nil;
+    @try {
+        // 1) 둘러싼 UICollectionView 와 indexPath (UIKit 공개 API)
+        UIView *sv = view.superview;
+        UICollectionView *cv = nil;
+        for (int i = 0; sv && i < 10; i++) {
+            if ([sv isKindOfClass:[UICollectionView class]]) { cv = (UICollectionView *)sv; break; }
+            sv = sv.superview;
         }
-    }
-    if (vm) {
-        vmClass = NSStringFromClass(object_getClass(vm)) ?: @"?";
-        @try {
-            // 1) ChatMessageViewModel.message (offset 16, Swift weak) → ManagedMessage
-            void *msgSlot = LVIvarSlotAddress(vm, "message");
-            if (msgSlot) {
-                id cand = LVWeakLoadStrongAt(msgSlot);
-                if (cand) {
-                    if (LVIsManagedMessage(cand)) { msgObj = cand; msgOwned = YES; }
-                    else LVWeakReleaseObj(cand);
-                }
-                if (!msgObj) {
-                    void *mp = NULL;
-                    memcpy(&mp, msgSlot, sizeof(void *));
-                    if (mp && LVLooksLikeObjectPtr(mp)) {
-                        id c2 = (__bridge id)mp;
-                        if (LVIsManagedMessage(c2)) msgObj = c2;
+        NSIndexPath *ip = nil;
+        if (cv && [cell isKindOfClass:[UICollectionViewCell class]]) {
+            ip = [cv indexPathForCell:(UICollectionViewCell *)cell];
+        }
+        // 2) dataSource 가 diffable data source 면 itemIdentifierForIndexPath: (공개 ObjC API)
+        id ds = cv ? cv.dataSource : nil;
+        id item = nil;
+        if (ds && ip) {
+            SEL selID = NSSelectorFromString(@"itemIdentifierForIndexPath:");
+            if ([ds respondsToSelector:selID]) {
+                IMP imp = [ds methodForSelector:selID];
+                if (imp) item = ((id (*)(id, SEL, id))imp)(ds, selID, ip);
+            }
+            if (!item) {
+                SEL selSnap = NSSelectorFromString(@"snapshot");
+                if ([ds respondsToSelector:selSnap]) {
+                    IMP imp = [ds methodForSelector:selSnap];
+                    id snap = imp ? ((id (*)(id, SEL))imp)(ds, selSnap) : nil;
+                    if (snap) {
+                        NSInteger ns = 1;
+                        SEL selNS = NSSelectorFromString(@"numberOfSections");
+                        if ([snap respondsToSelector:selNS]) {
+                            IMP i3 = [snap methodForSelector:selNS];
+                            if (i3) ns = ((NSInteger (*)(id, SEL))i3)(snap, selNS);
+                        }
+                        SEL selIDs = NSSelectorFromString(@"itemIdentifiers");
+                        if (ns == 1 && [snap respondsToSelector:selIDs]) {
+                            IMP i4 = [snap methodForSelector:selIDs];
+                            id arr = i4 ? ((id (*)(id, SEL))i4)(snap, selIDs) : nil;
+                            if ([arr isKindOfClass:[NSArray class]] && ip.item >= 0 && ip.item < (NSInteger)[(NSArray *)arr count]) {
+                                item = [(NSArray *)arr objectAtIndex:(NSUInteger)ip.item];
+                            }
+                        }
                     }
                 }
             }
-            if (!msgObj) {
-                @try {
-                    id v = [vm valueForKey:@"message"];
-                    if (v && LVIsManagedMessage(v)) msgObj = v;
-                } @catch (NSException *e) {}
-            }
-            if (msgObj) {
-                idStr = LVStrOf(LVVal(msgObj, @"id"));
-                id tsv = LVVal(msgObj, @"timestamp");
-                if ([tsv respondsToSelector:@selector(longLongValue)]) ts = [tsv longLongValue];
-                hit = LVUnsentHasMessage(msgObj);
-            }
-            if (!hit) {
-                long long vt = 0;
-                if (LVIvarInt64(vm, "timestamp", &vt) && vt > 100000000000LL) {
-                    if (ts <= 0) ts = vt;
-                    if (LVUnsentHasTs(vt)) hit = YES;
-                }
-            }
-            if (!hit) {
-                void *ip = NULL;
-                if (LVIvarRawPointer(vm, "messageIdentifier", &ip) && ip && LVLooksLikeObjectPtr(ip)) {
-                    id io = (__bridge id)ip;
-                    if ([io isKindOfClass:[NSString class]]) idStr = (NSString *)io;
-                    else if ([io isKindOfClass:[NSNumber class]]) idStr = [(NSNumber *)io stringValue];
-                    else if (io) idStr = [io description];
-                    if (idStr.length > 0 && LVUnsentHasId(idStr)) hit = YES;
-                }
-            }
-        } @catch (NSException *e) {}
-    }
-    static int probeLogs = 0;
-    if (__atomic_load_n(&probeLogs, __ATOMIC_RELAXED) < 28) {
-        int k = __atomic_fetch_add(&probeLogs, 1, __ATOMIC_RELAXED);
-        if (k < 28) {
-            LVLogFormat(@"[LV][D] CELL-PROBE cls=%@ vm=%@ weak=%d ts=%lld id=%@ hit=%d msg=%@",
-                        cn, vmClass, vmWeak, ts, LVTrunc(idStr ?: @"", 30), hit ? 1 : 0, msgObj ? @"yes" : @"no");
         }
+        NSString *itemClass = item ? (NSStringFromClass([item class]) ?: @"?") : @"-";
+        NSString *tok = nil, *desc = nil;
+        if ([item isKindOfClass:[NSString class]]) tok = (NSString *)item;
+        else if ([item isKindOfClass:[NSNumber class]]) tok = [(NSNumber *)item stringValue];
+        if (tok && LVUnsentMatchesToken(tok)) hit = YES;
+        if (item) {
+            @try { if ([item respondsToSelector:@selector(description)]) desc = [item description]; } @catch (NSException *e) {}
+            if (!hit && desc && LVUnsentMatchesToken(desc)) hit = YES;
+            if (!hit && desc && LVUnsentMatchesDescription(desc)) hit = YES;
+        }
+        logDetail = [NSString stringWithFormat:@"cv=%d ip=%@ ds=%@ item=%@ tok=%@ d=%@ hit=%d",
+                     cv ? 1 : 0,
+                     ip ? [NSString stringWithFormat:@"%ld/%ld", (long)ip.section, (long)ip.item] : @"-",
+                     ds ? (NSStringFromClass([ds class]) ?: @"?") : @"nil",
+                     itemClass, LVTrunc(tok ?: @"", 40), LVTrunc(desc ?: @"", 60), hit ? 1 : 0];
+    } @catch (NSException *e) { logDetail = @"probe-exc"; }
+
+    static int probeLogs = 0;
+    if (__atomic_load_n(&probeLogs, __ATOMIC_RELAXED) < 30) {
+        int k = __atomic_fetch_add(&probeLogs, 1, __ATOMIC_RELAXED);
+        if (k < 30) LVLogFormat(@"[LV][D] CELL-PROBE2 cls=%@ %@", cn, logDetail ?: @"?");
     }
 
     UILabel *badge = nil;
@@ -1492,14 +1345,12 @@ static void LVBadgeUpdateOnCell(id cell) {
         if (badge) badge.hidden = YES;
     } else {
         if (!badge) badge = LVBadgeMake(container);
-        LVBadgePlace(view, container, badge);
+        LVBadgePlace(container, badge);
         static int shownLogs = 0;
         if (__atomic_fetch_add(&shownLogs, 1, __ATOMIC_RELAXED) < 20) {
-            LVLogFormat(@"[LV][D] BADGE shown cls=%@ ts=%lld id=%@", cn, ts, LVTrunc(idStr ?: @"", 30));
+            LVLogFormat(@"[LV][D] BADGE shown cls=%@ %@", cn, logDetail ?: @"");
         }
     }
-    if (msgOwned && msgObj) LVWeakReleaseObj(msgObj);
-    if (vmOwned && vm) LVWeakReleaseObj(vm);
 }
 
 static void LVHookCellLayoutSubviews(id self, SEL _cmd) {
@@ -1775,7 +1626,6 @@ static void LVHandleCDSave(NSNotification *note) {
 static void LVLogManagedChangeDetail(NSString *tag, id o) {
     @try {
         if (LVIsManagedMessage(o)) {
-            LVEnsureSetContentTypeHook(o);
             NSArray<NSString *> *keys = LVChangedKeysOf(o);
             LVLogFormat(@"[LV][D] %@ MSG %@ keys=[%@]", tag, LVMsgSummary(o), [keys componentsJoinedByString:@","]);
         } else if (LVIsManagedChat(o)) {
@@ -1896,13 +1746,6 @@ static void LVInstallCoreDataHooks(void) {
         gLvOrigPrepareForDeletion = (void (*)(id, SEL))
             LVHookMethod(mm, NSSelectorFromString(@"prepareForDeletion"), (IMP)LVHookPrepareForDeletion);
         gLvH3Prepare = (gLvOrigPrepareForDeletion != NULL);
-        // v3: setContentType: 는 CoreData 동적 접근자라 설치 시점에 없을 수 있다 → 있으면 지금, 없으면 첫 메시지에서
-        Method ctM = class_getInstanceMethod(mm, NSSelectorFromString(@"setContentType:"));
-        if (ctM && method_getImplementation(ctM) != (IMP)LVHookSetContentType) {
-            gLvOrigSetContentType = (void (*)(id, SEL, short))method_getImplementation(ctM);
-            method_setImplementation(ctM, (IMP)LVHookSetContentType);
-            gLvSetContentTypeHooked = YES;
-        }
     }
     Class mc = LVManagedChatClass();
     if (mc) {
