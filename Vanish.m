@@ -1396,7 +1396,7 @@ static BOOL VNMediaCellRecord(UIView *cellView, long long *outChat, long long *o
     if (!msgName || !strstr(msgName, "ChatMessage")) return NO;
     Ivar recIv = VNClassIvar(msgCls, "record");
     if (!recIv) return NO;
-    void *recPtr = *(void **)((char *)(__bridge void *)msgPtr + ivar_getOffset(recIv));
+    void *recPtr = *(void **)((char *)msgPtr + ivar_getOffset(recIv));
     if (!recPtr) return NO;
     uintptr_t rp = (uintptr_t)recPtr;
     if ((rp & 7) != 0 || rp < 0x100000000ULL || rp > 0x00007FFFFFFFF000ULL) return NO;
@@ -1406,8 +1406,8 @@ static BOOL VNMediaCellRecord(UIView *cellView, long long *outChat, long long *o
     Ivar logIv = VNClassIvar(recCls, "serverLogID");
     if (!logIv) return NO;
     Ivar chatIv = VNClassIvar(recCls, "chatID");
-    long long log = *(long long *)((char *)(__bridge void *)recPtr + ivar_getOffset(logIv));
-    long long chat = chatIv ? *(long long *)((char *)(__bridge void *)recPtr + ivar_getOffset(chatIv)) : 0;
+    long long log = *(long long *)((char *)recPtr + ivar_getOffset(logIv));
+    long long chat = chatIv ? *(long long *)((char *)recPtr + ivar_getOffset(chatIv)) : 0;
     if (log <= 0) return NO;
     *outLog = log;
     *outChat = chat > 0 ? chat : 0;
