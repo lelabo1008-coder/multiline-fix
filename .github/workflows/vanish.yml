@@ -1,0 +1,18 @@
+name: Build Vanish
+on:
+  workflow_dispatch:
+  push:
+    paths: ['Vanish.m', '.github/workflows/vanish.yml']
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -miphoneos-version.min=15.0 -framework Foundation -framework UIKit \
+            -o Vanish.dylib Vanish.m
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vanish-dylib
+          path: Vanish.dylib
