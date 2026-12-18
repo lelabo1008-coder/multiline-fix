@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v15 (Message UPDATE 훅 + WRITE 로그 노이즈 제거)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v17 (실시간 삭제 알림 훅 + NSUserDefaults 영구 저장)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -139,6 +139,26 @@
 //                          type2#7·extraInfo#12(+ serverLogId#14·type#15·chatId#21·id#32) 값을
 //                          "UPDATE Message field <name>(#i) = …" 로 라벨을 붙여 기록(최대 120회, vnUpdFieldLogs).
 //                        — 설정 화면 버전 표기 "Vanish 1.6".
+//                  · v17: 삭제 방지 5곳 패치가 DB 덮어쓰기를 막아 UPDATE "Message" 의 type 0x4000 이 더 이상
+//                        기록되지 않으므로, 런타임 삭제 신호를 직접 잡아 별도 저장소에 영구 보관한다.
+//                        — (A) `vanish.deleted.ids.v1` (NSUserDefaults, "chatId:logId" 문자열, 최근 2,000건 FIFO):
+//                          시작 시 vn_deleted_store_load() 가 메모리 미디어 링(vn_media_add, kind 0·1)으로 전부 로드.
+//                          vn_persist_deleted_id(chat, log) → 링 등록 + NSUserDefaults 추가(비동기) + 배지 즉시 갱신
+//                          (메인큐 즉시 + 0.15초 뒤 1회, vn_trigger_badge_refresh).
+//                        — (B) 실시간 삭제 감지 훅 3종(VNHookDeletion):
+//                          ① -[NSNotificationCenter postNotificationName:object:userInfo:] 스위즐 —
+//                             이름(대소문자 무시)에 delete/rewrite/blind 가 있으면 `[Vanish][notif] name=… keys=…`
+//                             (최대 40회) 로그 + userInfo 의 logId(또는 logID·serverLogId)≠0 이면 chatId 와 함께 영구 저장.
+//                             이름에 sync/loco 가 있고 userInfo 에 logId 가 있으면 `[Vanish][notif-loco]` (최대 20회)만 기록.
+//                          ② didDeletedMessage: (ChattingTableViewController) · onNotifyLocoSyncDelete: ·
+//                             onNotifyChatMessageDeleted: (BaseChattingViewController/BaseThreadViewController) —
+//                             NSNotification.userInfo 의 chatId/logId 로 저장 + `[Vanish][hook] … chat=… log=…`.
+//                          ③ deleteMenuAction: (ChatMessageCellViewSubmenuHandler) — 보조 진단 로그만
+//                             (`[Vanish][hook] deleteMenuAction chat=… log=…`), 저장은 하지 않음.
+//                        — (C) v14~v16 의 WRITE seen/bind/text/field 진단 로그는 모두 끄고(UPDATE type 0x4000
+//                          감지 훅·UPDATE deleted media 등록 등 기능은 유지), 로그는 notif·hook·badge 위주로 정리.
+//                        — 배지 위치는 v14~v16 의 "시간(BubbleStatusStackView) 바로 위" 그대로.
+//                        — 설정 화면 버전 표기 "Vanish 1.7".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -167,6 +187,7 @@ static NSString *const kKeyHaptics     = @"vanish.shake.haptics";
 static NSString *const kKeySetupDone   = @"vanish.setup.done";
 static NSString *const kKeyProjection  = @"vanish.deleted.projection";
 static NSString *const kKeyBadge       = @"vanish.deleted.badge";
+static NSString *const kKeyDeletedIds  = @"vanish.deleted.ids.v1";   // (v17) 실시간 삭제 (chatId:logId) 영구 저장
 
 static BOOL VNIsKakaoTalk(void) {
     NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
@@ -477,10 +498,6 @@ static int vnColumnMasked = 0;
 static int vnBindNeutralized = 0;
 static int vnTypePredicateRewrites = 0;
 static int vnTypePredicateLogs = 0;
-static int vnUpdLogs = 0;               // (v15) UPDATE "Message"/"OpenChatMessage"·INSERT "DeletedMessage" prepare 로그 최대 30회
-static int vnUpdBindLogs = 0;           // (v16) WRITE SQL bind 값 로그 최대 200회
-static int vnUpdFieldLogs = 0;          // (v16) UPDATE "Message" 필드 라벨 로그 최대 120회
-static int vnUpdParseLogs = 0;          // (v15) UPDATE 훅 파싱 로그 최대 8회
 static int vnUpdMediaLogs = 0;          // (v15) UPDATE 로 등록한 삭제 미디어 로그 최대 20회
 static int vnUpdLookupFailLogs = 0;     // (v15) UPDATE id 조회 실패 로그 최대 4회
 static int vnBadgeApplied = 0;
@@ -876,7 +893,7 @@ static const char *vn_stmt_sql(vn_lane *L, sqlite3_stmt *stmt) {
     return L->sql(stmt);
 }
 
-// (v16) 진단 대상 WRITE SQL 판별은 아래 vn_sql_write_diag_kind() 로 옮겼다(키워드·테이블 정확 매칭).
+// (v17) v14~v16 의 WRITE seen/bind/text/field 진단 로그는 제거했다(기능 훅만 유지).
 
 // ─────────────────────────────────────────────────────────────────────────
 // (v15) UPDATE "Message"/"OpenChatMessage" 훅
@@ -904,6 +921,7 @@ static int vnUpdArmed = 0;
 static pthread_mutex_t vnUpdLock = PTHREAD_MUTEX_INITIALIZER;
 
 static void vn_media_add(long long chat, long long log, int kind);   // 아래(v6 미디어 레지스트리)에서 정의
+static void vn_persist_deleted_id(long long chat, long long log);   // 아래(v17 영구 저장소)에서 정의
 static void VNMediaBadgeUpdate(UITableViewCell *cell);              // 아래(v6 배지)에서 정의
 
 static BOOL vn_sql_ident_char(char c) {
@@ -931,115 +949,6 @@ static BOOL vn_sql_word_eq(const char *w, size_t wl, const char *lower) {
         if (vn_lc((unsigned char)w[i]) != lower[i]) return NO;
     }
     return YES;
-}
-
-// (v16) SQL 식별자 하나("…" 따옴표 또는 일반)를 읽어 out 에 널 종료로 담고 pos 를 다음으로 전진.
-static BOOL vn_sql_next_ident(const char *sql, size_t n, size_t *pos, char *out, size_t outsz) {
-    if (!sql || !pos || !out || outsz == 0) return NO;
-    size_t i = *pos;
-    while (i < n && isspace((unsigned char)sql[i])) i++;
-    if (i >= n) return NO;
-    size_t tl = 0;
-    if (sql[i] == '"') {
-        size_t j = i + 1;
-        while (j < n) {
-            if (sql[j] == '"') {
-                if (j + 1 < n && sql[j + 1] == '"') {
-                    if (tl + 1 < outsz) out[tl++] = '"';
-                    j += 2;
-                    continue;
-                }
-                break;
-            }
-            if (tl + 1 < outsz) out[tl++] = sql[j];
-            j++;
-        }
-        if (j >= n) return NO;
-        i = j + 1;
-    } else {
-        size_t j = i;
-        while (j < n && vn_sql_ident_char(sql[j])) {
-            if (tl + 1 < outsz) out[tl++] = sql[j];
-            j++;
-        }
-        if (j == i) return NO;
-        i = j;
-    }
-    out[tl] = '\0';
-    *pos = i;
-    return YES;
-}
-
-// [schema.]table — 점이 있으면 마지막 식별자를 테이블 이름으로 읽는다.
-static BOOL vn_sql_read_table(const char *sql, size_t n, size_t *pos, char *out, size_t outsz) {
-    char first[128];
-    if (!vn_sql_next_ident(sql, n, pos, first, sizeof(first))) return NO;
-    size_t i = *pos;
-    while (i < n && isspace((unsigned char)sql[i])) i++;
-    if (i < n && sql[i] == '.') {
-        i++;
-        *pos = i;
-        return vn_sql_next_ident(sql, n, pos, out, outsz);
-    }
-    *pos = i;
-    size_t fl = strlen(first);
-    if (fl >= outsz) fl = outsz - 1;
-    memcpy(out, first, fl);
-    out[fl] = '\0';
-    return YES;
-}
-
-// (v16) 진단 대상 WRITE SQL 을 엄격 판별한다.
-//   반환: 0 = 대상 아님, 1 = UPDATE "Message", 2 = UPDATE "OpenChatMessage", 3 = INSERT [INTO] "DeletedMessage"
-//   · SendingMessage / ChatUnreadInfo 는 어떤 형태로도 제외.
-//   · INSERT INTO "Message" 도 제외(오직 위 세 가지 + 대소문자/따옴표/스키마 접두 없는 형태만).
-static int vn_sql_write_diag_kind(const char *sql, size_t n) {
-    if (!sql || n == 0 || n > (1u << 20)) return 0;
-    if (vn_has_ci(sql, n, "sendingmessage")) return 0;
-    if (vn_has_ci(sql, n, "chatunreadinfo")) return 0;
-    size_t i = 0;
-    while (i < n && isspace((unsigned char)sql[i])) i++;
-    size_t ks = i;
-    while (i < n && vn_sql_ident_char(sql[i])) i++;
-    size_t kl = i - ks;
-    if (kl == 0 || kl > 16) return 0;
-    BOOL isUpd = vn_sql_word_eq(sql + ks, kl, "update");
-    BOOL isIns = (!isUpd && vn_sql_word_eq(sql + ks, kl, "insert"));
-    if (!isUpd && !isIns) return 0;
-    char w[128];
-    // OR <conflict> (선택)
-    size_t j = i;
-    if (vn_sql_next_ident(sql, n, &j, w, sizeof(w)) && vn_sql_word_eq(w, strlen(w), "or")) {
-        if (vn_sql_next_ident(sql, n, &j, w, sizeof(w))) i = j;
-    }
-    if (isIns) {
-        // INSERT [OR …] [INTO] table
-        j = i;
-        if (vn_sql_next_ident(sql, n, &j, w, sizeof(w)) && vn_sql_word_eq(w, strlen(w), "into")) i = j;
-    }
-    char table[128];
-    if (!vn_sql_read_table(sql, n, &i, table, sizeof(table))) return 0;
-    if (isUpd) {
-        if (vn_sql_word_eq(table, strlen(table), "message")) return 1;
-        if (vn_sql_word_eq(table, strlen(table), "openchatmessage")) return 2;
-        return 0;
-    }
-    if (vn_sql_word_eq(table, strlen(table), "deletedmessage")) return 3;
-    return 0;
-}
-
-static BOOL vn_sql_is_write_diag(const char *sql, size_t n) {
-    return vn_sql_write_diag_kind(sql, n) != 0;
-}
-
-// (v16) WRITE 로그 각 줄에 붙는 짧은 SQL 라벨(가독성용).
-static const char *vn_sql_write_diag_label(int kind) {
-    switch (kind) {
-        case 1: return "UPDATE Message";
-        case 2: return "UPDATE OpenChatMessage";
-        case 3: return "INSERT DeletedMessage";
-    }
-    return "WRITE";
 }
 
 // UPDATE [OR <conflict>] [schema.]table SET ... [WHERE ...] 에서
@@ -1256,7 +1165,7 @@ static void vn_upd_lookup_media(vn_lane *L, sqlite3_stmt *stmt, long long rowId,
             long long chat = L->column_int64 ? L->column_int64(sel, 0) : 0;
             long long log = L->column_int64 ? L->column_int64(sel, 1) : 0;
             if (log > 0) {
-                vn_media_add(chat, log, kind);
+                vn_persist_deleted_id(chat, log);
                 int k = __atomic_fetch_add(&vnUpdMediaLogs, 1, __ATOMIC_RELAXED);
                 if (k < 20) VNLog(@"[Vanish][SQL] UPDATE deleted media registered (kind %d, chat %lld, log %lld)", kind, chat, log);
             } else {
@@ -1417,24 +1326,13 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
             *pzTail = zSql + origLen;
         }
     }
-    // (v15) 진단: UPDATE "Message"/"OpenChatMessage" · INSERT "DeletedMessage" SQL 원문 (최대 30회, 600자)
-    //   v14 처럼 ChatUnreadInfo UPDATE 가 로그를 소진해 Message bind 가 안 찍히지 않게 테이블을 좁혔다.
-    if (rc == 0 && zSql && __atomic_load_n(&vnUpdLogs, __ATOMIC_RELAXED) < 30) {
-        size_t zn = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
-        if (vn_sql_is_write_diag(zSql, zn)) {
-            int k = __atomic_fetch_add(&vnUpdLogs, 1, __ATOMIC_RELAXED);
-            if (k < 30) VNLog(@"[Vanish][SQL] WRITE seen: %.600s", zSql);
-        }
-    }
-    // (v15) UPDATE "Message"/"OpenChatMessage" 이고 SET 에 type=? 이 있으면 파라미터 슬롯 저장
+    // (v17) v14~v16 의 WRITE seen/bind/text/field 진단 로그는 모두 끄고,
+    //   UPDATE "Message"/"OpenChatMessage" 의 type 0x4000 감지 훅(기능)만 무음으로 유지한다.
     if (rc == 0 && ppStmt && *ppStmt && zSql) {
         size_t zn = (nByte >= 0) ? (size_t)nByte : strlen(zSql);
         int ukind = 0, tIdx = 0, cIdx = 0, lIdx = 0, iIdx = 0;
         if (vn_parse_update_message(zSql, zn, &ukind, &tIdx, &cIdx, &lIdx, &iIdx)) {
             vn_upd_store_stmt(*ppStmt, ukind, tIdx, cIdx, lIdx, iIdx);
-            int k = __atomic_fetch_add(&vnUpdParseLogs, 1, __ATOMIC_RELAXED);
-            if (k < 8) VNLog(@"[Vanish][SQL] UPDATE hook armed (kind %d, type#%d chat#%d log#%d id#%d)",
-                             ukind, tIdx, cIdx, lIdx, iIdx);
         } else {
             vn_upd_clear_stmt(*ppStmt);
         }
@@ -1451,7 +1349,8 @@ static int vn_prepare_impl(vn_lane *L, int kind, sqlite3 *db, const char *zSql, 
 // 이후 셀 표시 시점에 ChatMessage.record → MessageRecord 의 (chatID, serverLogID) 로 조회한다.
 //   · kind: 0 = Message(일반채팅), 1 = OpenChatMessage(오픈채팅) — SQL 에 openchatmessage 포함 여부
 //   · chat 을 SELECT 목록에서 못 읽은 경우(0)에는 log 로만 매칭한다.
-#define VN_MEDIA_RING 4096
+// (v17) 영구 저장 최대 2,000건 × kind 0·1(4,000칸) + 실시간 감지분까지 넉넉히 들어가도록 8192.
+#define VN_MEDIA_RING 8192
 
 typedef struct {
     long long chat;
@@ -1465,7 +1364,8 @@ static int vnMediaNext = 0;
 static int vnMediaCaptured = 0;
 static pthread_mutex_t vnMediaLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void vn_media_add(long long chat, long long log, int kind) {
+// quiet=YES 면 첫 6회 로그 없이 링에만 등록한다(시작 시 영구 저장소 대량 로드용).
+static void vn_media_add_ex(long long chat, long long log, int kind, BOOL quiet) {
     if (log <= 0) return;
     pthread_mutex_lock(&vnMediaLock);
     if (!vnMediaRing) {
@@ -1486,8 +1386,14 @@ static void vn_media_add(long long chat, long long log, int kind) {
     vnMediaNext = (vnMediaNext + 1) % VN_MEDIA_RING;
     if (vnMediaCount < VN_MEDIA_RING) vnMediaCount++;
     pthread_mutex_unlock(&vnMediaLock);
-    int n = __atomic_fetch_add(&vnMediaCaptured, 1, __ATOMIC_RELAXED);
-    if (n < 6) VNLog(@"[Vanish][SQL] deleted media registered (kind %d, chat %lld, log %lld)", kind, chat, log);
+    if (!quiet) {
+        int n = __atomic_fetch_add(&vnMediaCaptured, 1, __ATOMIC_RELAXED);
+        if (n < 6) VNLog(@"[Vanish][SQL] deleted media registered (kind %d, chat %lld, log %lld)", kind, chat, log);
+    }
+}
+
+static void vn_media_add(long long chat, long long log, int kind) {
+    vn_media_add_ex(chat, log, kind, NO);
 }
 
 static BOOL vn_media_contains(long long chat, long long log, int kind) {
@@ -1501,6 +1407,97 @@ static BOOL vn_media_contains(long long chat, long long log, int kind) {
     }
     pthread_mutex_unlock(&vnMediaLock);
     return found;
+}
+
+// ── (v17) 삭제된 (chatId, logId) 영구 저장소 — NSUserDefaults "vanish.deleted.ids.v1" ────────
+//   값: "chatId:logId" 문자열 배열(최근 2,000건 FIFO, 오래된 것부터 제거).
+//   앱을 껐다 켜도 실시간으로 감지한 삭제 미디어의 [삭제됨] 배지가 유지되도록
+//   시작 시 vn_deleted_store_load() 가 메모리 링(vn_media_add_ex, kind 0·1)으로 전부 올린다.
+//   vn_media_contains 가 kind(0=일반, 1=오픈채팅)를 엄격히 비교하므로 두 kind 모두 등록한다.
+static const NSUInteger vnDeletedStoreMax = 2000;
+static NSMutableArray<NSString *> *vnDeletedIds = nil;
+static NSMutableSet<NSString *> *vnDeletedIdSet = nil;
+static pthread_mutex_t vnDeletedLock = PTHREAD_MUTEX_INITIALIZER;
+static int vnDeletedStoreLogs = 0;
+
+// 실시간 감지된 삭제 (chat, log): ① 메모리 링 등록 ② NSUserDefaults "chatId:logId" 추가(비동기 저장)
+//   ③ 배지 즉시 갱신(메인큐 즉시 + 0.15초 뒤 1회). 이미 있으면 저장·로그 없이 갱신만 한다.
+static void vn_persist_deleted_id(long long chat, long long log) {
+    if (log <= 0) return;
+    vn_media_add(chat, log, 0);
+    vn_media_add(chat, log, 1);
+    NSString *key = [NSString stringWithFormat:@"%lld:%lld", chat, log];
+    BOOL added = NO;
+    NSUInteger total = 0;
+    NSArray<NSString *> *snapshot = nil;
+    pthread_mutex_lock(&vnDeletedLock);
+    if (!vnDeletedIds) {
+        vnDeletedIds = [NSMutableArray array];
+        vnDeletedIdSet = [NSMutableSet set];
+    }
+    if (![vnDeletedIdSet containsObject:key]) {
+        [vnDeletedIds addObject:key];
+        [vnDeletedIdSet addObject:key];
+        while (vnDeletedIds.count > vnDeletedStoreMax) {
+            NSString *old = vnDeletedIds.firstObject;
+            if (old) [vnDeletedIdSet removeObject:old];
+            [vnDeletedIds removeObjectAtIndex:0];
+        }
+        added = YES;
+        snapshot = [vnDeletedIds copy];
+    }
+    total = vnDeletedIds.count;
+    pthread_mutex_unlock(&vnDeletedLock);
+    if (added) {
+        // synchronize 대신 비동기 저장 — NSUserDefaults 는 thread-safe 이고 시스템이 주기적으로 기록한다.
+        [[NSUserDefaults standardUserDefaults] setObject:snapshot forKey:kKeyDeletedIds];
+        int k = __atomic_fetch_add(&vnDeletedStoreLogs, 1, __ATOMIC_RELAXED);
+        if (k < 30) VNLog(@"[Vanish][persist] deleted id added chat=%lld log=%lld (total %lu)",
+                          chat, log, (unsigned long)total);
+    }
+    vn_trigger_badge_refresh();
+}
+
+// 시작 시(생성자, SQL 훅 설치 전) NSUserDefaults 에서 읽어 메모리 링에 전부 올린다.
+static void vn_deleted_store_load(void) {
+    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:kKeyDeletedIds];
+    pthread_mutex_lock(&vnDeletedLock);
+    if (!vnDeletedIds) {
+        vnDeletedIds = [NSMutableArray array];
+        vnDeletedIdSet = [NSMutableSet set];
+    }
+    NSUInteger loaded = 0;
+    for (id item in arr) {
+        if (![item isKindOfClass:[NSString class]]) continue;
+        NSString *sk = (NSString *)item;
+        if ([vnDeletedIdSet containsObject:sk]) continue;
+        NSRange colon = [sk rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        long long chat = [[sk substringToIndex:colon.location] longLongValue];
+        long long log = [[sk substringFromIndex:colon.location + 1] longLongValue];
+        if (log <= 0) continue;
+        [vnDeletedIds addObject:sk];
+        [vnDeletedIdSet addObject:sk];
+        loaded++;
+        vn_media_add_ex(chat, log, 0, YES);
+        vn_media_add_ex(chat, log, 1, YES);
+    }
+    while (vnDeletedIds.count > vnDeletedStoreMax) {
+        NSString *old = vnDeletedIds.firstObject;
+        if (old) [vnDeletedIdSet removeObject:old];
+        [vnDeletedIds removeObjectAtIndex:0];
+    }
+    NSUInteger total = vnDeletedIds.count;
+    pthread_mutex_unlock(&vnDeletedLock);
+    VNLog(@"[Vanish][persist] loaded %lu deleted ids (total %lu)",
+          (unsigned long)loaded, (unsigned long)total);
+}
+
+static NSUInteger vn_deleted_store_count(void) {
+    pthread_mutex_lock(&vnDeletedLock);
+    NSUInteger n = vnDeletedIds ? vnDeletedIds.count : 0;
+    pthread_mutex_unlock(&vnDeletedLock);
+    return n;
 }
 
 // 같은 stmt 의 컬럼 이름(대소문자 무시)으로 컬럼 인덱스 찾기
@@ -1563,7 +1560,7 @@ static void vn_upd_bind_check(vn_lane *L, sqlite3_stmt *stmt, int idx, long long
     pthread_mutex_unlock(&vnUpdLock);
     if (!fire) return;
     if (log != 0) {
-        vn_media_add(chat, log, kind);
+        vn_persist_deleted_id(chat, log);
         int k = __atomic_fetch_add(&vnUpdMediaLogs, 1, __ATOMIC_RELAXED);
         if (k < 20) VNLog(@"[Vanish][SQL] UPDATE deleted media registered (kind %d, chat %lld, log %lld)", kind, chat, log);
     } else if (rowId != 0) {
@@ -1572,48 +1569,10 @@ static void vn_upd_bind_check(vn_lane *L, sqlite3_stmt *stmt, int idx, long long
     vn_trigger_badge_refresh();
 }
 
-// (v16) UPDATE "Message" 필드 라벨 로그 — v15 실기기 SQL 의 SET 절 파라미터 순서 기준.
-//   #3 status, #5 supplement, #7 type2, #12 extraInfo, #14 serverLogId, #15 type, #21 chatId, #32 id.
-//   bind_int64 / bind_text 양쪽에서 호출해 무엇이 바인드되는지 이름을 붙여 찍는다(최대 120회).
-static void vn_upd_field_log(int diagKind, int idx, long long ival, const char *text, int textLen) {
-    if (diagKind != 1) return;                 // UPDATE "Message" 만
-    const char *name = NULL;
-    switch (idx) {
-        case 3:  name = "status"; break;
-        case 5:  name = "supplement"; break;
-        case 7:  name = "type2"; break;
-        case 12: name = "extraInfo"; break;
-        case 14: name = "serverLogId"; break;
-        case 15: name = "type"; break;
-        case 21: name = "chatId"; break;
-        case 32: name = "id"; break;
-        default: return;
-    }
-    int k = __atomic_fetch_add(&vnUpdFieldLogs, 1, __ATOMIC_RELAXED);
-    if (k >= 120) return;
-    if (text) {
-        int lim = (textLen >= 0 && textLen < 60) ? textLen : 60;
-        VNLog(@"[Vanish][SQL] UPDATE Message field %s(#%d) = \"%.*s\"", name, idx, lim, text);
-    } else {
-        VNLog(@"[Vanish][SQL] UPDATE Message field %s(#%d) = %lld", name, idx, ival);
-    }
-}
-
 static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value) {
     if (!L->bind_int64) return 0;
     // (v15) UPDATE "Message"/"OpenChatMessage" type 0x4000 감지 → 미디어 등록 + 화면 갱신
     if (stmt) vn_upd_bind_check(L, stmt, idx, value);
-    // (v16) 진단: WRITE SQL(UPDATE "Message"/"OpenChatMessage", INSERT "DeletedMessage" 만;
-    //       SendingMessage·ChatUnreadInfo·INSERT "Message" 제외) bind_int64 값 (최대 200회)
-    if (stmt && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 200) {
-        const char *ws = vn_stmt_sql(L, stmt);
-        int dk = ws ? vn_sql_write_diag_kind(ws, strlen(ws)) : 0;
-        if (dk) {
-            int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
-            if (wk < 200) VNLog(@"[Vanish][SQL] WRITE %s bind #%d = %lld", vn_sql_write_diag_label(dk), idx, value);
-            vn_upd_field_log(dk, idx, value, NULL, -1);
-        }
-    }
     if (value == 0x4000 && vnProjectionEnabled && stmt) {
         const char *sql = vn_stmt_sql(L, stmt);
         if (sql && vn_sql_is_message_read(sql)) {
@@ -1628,22 +1587,10 @@ static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value
     return L->bind_int64(stmt, idx, value);
 }
 
-// (v16) 진단: WRITE SQL 의 sqlite3_bind_text 값 로그(최대 200회, vnUpdBindLogs 공유)
+// (v17) WRITE bind_text 진단 로그 제거 — 원본 sqlite3_bind_text 로 그대로 넘긴다.
 static int vn_bind_text_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, const char *text, int nByte,
                              void (*destructor)(void *)) {
     if (!L->bind_text) return 0;
-    if (stmt && text && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 200) {
-        const char *ws = vn_stmt_sql(L, stmt);
-        int dk = ws ? vn_sql_write_diag_kind(ws, strlen(ws)) : 0;
-        if (dk) {
-            int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
-            if (wk < 200) {
-                int lim = (nByte >= 0 && nByte < 100) ? nByte : 100;
-                VNLog(@"[Vanish][SQL] WRITE %s text #%d = \"%.*s\"", vn_sql_write_diag_label(dk), idx, lim, text);
-            }
-            vn_upd_field_log(dk, idx, 0, text, nByte);
-        }
-    }
     return L->bind_text(stmt, idx, text, nByte, destructor);
 }
 
@@ -2680,6 +2627,202 @@ static void VNHookMediaBadge(void) {
           NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView") ? @"ok" : @"missing");
 }
 
+#pragma mark - 2-c-2) (v17) 실시간 삭제 감지 훅 (NSNotificationCenter · didDeletedMessage · deleteMenuAction)
+
+static int vnNotifLogs = 0;
+static int vnNotifLocoLogs = 0;
+static int vnHookLogs = 0;
+static int vnHookMissLogs = 0;
+static int vnDeleteMenuLogs = 0;
+
+// userInfo 에서 key 후보(대소문자 무시) 중 처음 찾은 값을 longLongValue 로 돌려준다.
+static long long vn_ui_int64_ci(NSDictionary *ui, const char *wantLower) {
+    if (!ui) return 0;
+    for (id key in ui) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        const char *k = [(NSString *)key UTF8String];
+        if (!k) continue;
+        size_t i = 0;
+        while (k[i] && wantLower[i] && vn_lc((unsigned char)k[i]) == (unsigned char)wantLower[i]) i++;
+        if (k[i] == 0 && wantLower[i] == 0) {
+            id v = [ui objectForKey:key];
+            if ([v respondsToSelector:@selector(longLongValue)]) return [v longLongValue];
+        }
+    }
+    return 0;
+}
+
+static long long vn_notif_log_id(NSDictionary *ui) {
+    long long v = vn_ui_int64_ci(ui, "logid");
+    if (v == 0) v = vn_ui_int64_ci(ui, "serverlogid");
+    if (v == 0) v = vn_ui_int64_ci(ui, "log_id");
+    if (v == 0) v = vn_ui_int64_ci(ui, "server_log_id");
+    return v;
+}
+
+static long long vn_notif_chat_id(NSDictionary *ui) {
+    long long v = vn_ui_int64_ci(ui, "chatid");
+    if (v == 0) v = vn_ui_int64_ci(ui, "chat_id");
+    return v;
+}
+
+static NSString *vn_notif_keys_text(NSDictionary *ui) {
+    if (!ui) return @"nil";
+    NSArray *keys = nil;
+    @try { keys = ui.allKeys; } @catch (NSException *e) { keys = nil; }
+    if (!keys) return @"nil";
+    NSString *t = [keys description];
+    if (t.length > 200) t = [t substringToIndex:200];
+    return t;
+}
+
+// 1) -[NSNotificationCenter postNotificationName:object:userInfo:] 스위즐
+//    (Swift NotificationCenter.post 도 이 ObjC 메서드로 내려온다.)
+//    이름(대소문자 무시)에 delete/rewrite/blind 가 있으면 진단 로그(최대 40회)를 찍고,
+//    userInfo 의 logId(또는 logID·serverLogId)가 0이 아니면 chatId 와 함께 영구 저장 + 배지 갱신.
+//    이름에 sync/loco 가 있고 userInfo 에 logId 가 있으면 [notif-loco] 진단 로그(최대 20회)만 남긴다.
+static void VNPostNotification(id self, SEL _cmd, id aName, id anObject, id aUserInfo) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, aName, anObject, aUserInfo);
+    @try {
+        if (![aName isKindOfClass:[NSString class]]) return;
+        NSString *nm = (NSString *)aName;
+        if (nm.length == 0 || nm.length > 256) return;
+        NSDictionary *ui = [aUserInfo isKindOfClass:[NSDictionary class]] ? (NSDictionary *)aUserInfo : nil;
+        BOOL del = [nm rangeOfString:@"delete" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        BOOL rw  = [nm rangeOfString:@"rewrite" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        BOOL bl  = [nm rangeOfString:@"blind" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (!(del || rw || bl)) {
+            BOOL sync = [nm rangeOfString:@"sync" options:NSCaseInsensitiveSearch].location != NSNotFound;
+            BOOL loco = [nm rangeOfString:@"loco" options:NSCaseInsensitiveSearch].location != NSNotFound;
+            if ((sync || loco) && ui) {
+                long long log = vn_notif_log_id(ui);
+                if (log > 0) {
+                    int k = __atomic_fetch_add(&vnNotifLocoLogs, 1, __ATOMIC_RELAXED);
+                    if (k < 20) VNLog(@"[Vanish][notif-loco] name=%@ keys=%@", nm, vn_notif_keys_text(ui));
+                }
+            }
+            return;
+        }
+        int k = __atomic_fetch_add(&vnNotifLogs, 1, __ATOMIC_RELAXED);
+        if (k < 40) VNLog(@"[Vanish][notif] name=%@ keys=%@", nm, vn_notif_keys_text(ui));
+        long long log = vn_notif_log_id(ui);
+        if (log > 0) {
+            long long chat = vn_notif_chat_id(ui);
+            vn_persist_deleted_id(chat, log);
+            vn_trigger_badge_refresh();
+        }
+    } @catch (NSException *e) { }
+}
+
+// 2) -didDeletedMessage: / -onNotifyLocoSyncDelete: / -onNotifyChatMessageDeleted:
+//    인자(NSNotification)의 userInfo 에서 chatId·logId 를 꺼내 영구 저장 + 배지 갱신 + hook 로그.
+static void vn_hook_notified_delete(id self, SEL _cmd, id arg, NSString *label) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
+    @try {
+        NSDictionary *ui = nil;
+        if ([arg isKindOfClass:[NSNotification class]]) ui = [(NSNotification *)arg userInfo];
+        else if ([arg isKindOfClass:[NSDictionary class]]) ui = (NSDictionary *)arg;
+        else if (arg && [arg respondsToSelector:@selector(userInfo)]) {
+            id u = [arg valueForKey:@"userInfo"];
+            if ([u isKindOfClass:[NSDictionary class]]) ui = (NSDictionary *)u;
+        }
+        long long log = vn_notif_log_id(ui);
+        if (log > 0) {
+            long long chat = vn_notif_chat_id(ui);
+            int k = __atomic_fetch_add(&vnHookLogs, 1, __ATOMIC_RELAXED);
+            if (k < 30) VNLog(@"[Vanish][hook] %@ chat=%lld log=%lld", label, chat, log);
+            vn_persist_deleted_id(chat, log);
+            vn_trigger_badge_refresh();
+        } else {
+            int k = __atomic_fetch_add(&vnHookMissLogs, 1, __ATOMIC_RELAXED);
+            if (k < 8) VNLog(@"[Vanish][hook] %@ no logId (arg %@)", label,
+                             arg ? NSStringFromClass(object_getClass(arg)) : @"nil");
+        }
+    } @catch (NSException *e) { }
+}
+
+static void VNHookDidDeletedMessage(id self, SEL _cmd, id arg) {
+    vn_hook_notified_delete(self, _cmd, arg, @"didDeletedMessage");
+}
+static void VNHookNotifyLocoSyncDelete(id self, SEL _cmd, id arg) {
+    vn_hook_notified_delete(self, _cmd, arg, @"onNotifyLocoSyncDelete");
+}
+static void VNHookNotifyChatMessageDeleted(id self, SEL _cmd, id arg) {
+    vn_hook_notified_delete(self, _cmd, arg, @"onNotifyChatMessageDeleted");
+}
+
+// 3) ChatMessageCellViewSubmenuHandler -deleteMenuAction: (보조 진단 — 저장하지 않는다.
+//    실제 삭제 완료는 didDeletedMessage: / postNotificationName: 시점에만 영구 저장)
+static void VNDeleteMenuAction(id self, SEL _cmd, id sender) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, sender);
+    @try {
+        if (__atomic_load_n(&vnDeleteMenuLogs, __ATOMIC_RELAXED) >= 20) return;
+        int k = __atomic_fetch_add(&vnDeleteMenuLogs, 1, __ATOMIC_RELAXED);
+        if (k >= 20) return;
+        id msg = VNIvarObject(self, "message");
+        long long chat = 0, log = 0;
+        int kind = 0;
+        NSString *why = nil;
+        BOOL ok = msg ? VNMediaRecordFromMessage(msg, &chat, &log, &kind, &why) : NO;
+        if (ok) {
+            VNLog(@"[Vanish][hook] deleteMenuAction chat=%lld log=%lld", chat, log);
+        } else {
+            VNLog(@"[Vanish][hook] deleteMenuAction record fail — %@ (msg %@)",
+                  msg ? (why ?: @"?") : @"no message",
+                  msg ? NSStringFromClass(object_getClass(msg)) : @"nil");
+        }
+    } @catch (NSException *e) { }
+}
+
+static void vn_hook_selector_on_class(const char *clsName, const char *selName, IMP newIMP, const char *tag) {
+    Class cls = NSClassFromString([NSString stringWithUTF8String:clsName]);
+    SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+    if (cls && sel && class_getInstanceMethod(cls, sel)) {
+        VNHookMethod(cls, sel, newIMP);
+        VNLog(@"[Vanish][hook] installed %s (%s)", tag, selName);
+        return;
+    }
+    VNLog(@"[Vanish][hook] skip %s — %@", tag, cls ? @"no selector" : @"no class");
+}
+
+static void VNHookDeletion(void) {
+    // 1) NSNotificationCenter postNotificationName:object:userInfo:
+    //    defaultCenter 의 실제 클래스가 NSNotificationCenter 와 다르면(서브클래스) 먼저 훅해
+    //    원본 IMP 를 정확히 보관한 뒤 슈퍼클래스를 훅한다(재귀 방지).
+    SEL postSel = NSSelectorFromString(@"postNotificationName:object:userInfo:");
+    Class nc = NSClassFromString(@"NSNotificationCenter");
+    Class instCls = nc ? object_getClass([NSNotificationCenter defaultCenter]) : Nil;
+    if (postSel) {
+        if (instCls && instCls != nc && class_getInstanceMethod(instCls, postSel)) {
+            VNHookMethod(instCls, postSel, (IMP)VNPostNotification);
+            VNLog(@"[Vanish][hook] installed postNotificationName (%@)", NSStringFromClass(instCls));
+        }
+        if (nc && class_getInstanceMethod(nc, postSel)) {
+            VNHookMethod(nc, postSel, (IMP)VNPostNotification);
+            if (!instCls || instCls == nc) VNLog(@"[Vanish][hook] installed postNotificationName");
+        } else {
+            VNLog(@"[Vanish][hook] skip postNotificationName");
+        }
+    }
+    // 2) 삭제 알림 콜백 셀렉터 (없는 클래스/셀렉터는 skip — 크래시 금지)
+    vn_hook_selector_on_class("_TtC9KakaoTalk27ChattingTableViewController", "didDeletedMessage:",
+                              (IMP)VNHookDidDeletedMessage, "didDeletedMessage");
+    vn_hook_selector_on_class("_TtC9KakaoTalk26BaseChattingViewController", "onNotifyLocoSyncDelete:",
+                              (IMP)VNHookNotifyLocoSyncDelete, "onNotifyLocoSyncDelete");
+    vn_hook_selector_on_class("_TtC9KakaoTalk26BaseChattingViewController", "onNotifyChatMessageDeleted:",
+                              (IMP)VNHookNotifyChatMessageDeleted, "onNotifyChatMessageDeleted");
+    vn_hook_selector_on_class("_TtC9KakaoTalk24BaseThreadViewController", "onNotifyLocoSyncDelete:",
+                              (IMP)VNHookNotifyLocoSyncDelete, "onNotifyLocoSyncDelete(thread)");
+    vn_hook_selector_on_class("_TtC9KakaoTalk24BaseThreadViewController", "onNotifyChatMessageDeleted:",
+                              (IMP)VNHookNotifyChatMessageDeleted, "onNotifyChatMessageDeleted(thread)");
+    // 3) 보조 진단
+    vn_hook_selector_on_class("_TtC9KakaoTalk33ChatMessageCellViewSubmenuHandler", "deleteMenuAction:",
+                              (IMP)VNDeleteMenuAction, "deleteMenuAction");
+}
+
 #pragma mark - 2-d) 오픈채팅 탭 위·아래 광고 행 공백 제거 (v7 → v8 안전 갱신 → v9 스켈레톤 행 0높이)
 
 // 26.11.0 실측 (reports/vanish_26.11.0_v6_build.md §2-1 및 후속 추적):
@@ -3233,7 +3376,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.6";
+            cell.detailTextLabel.text = @"Vanish 1.7";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
@@ -3433,6 +3576,10 @@ static void VanishInit(void) {
     BOOL ads = VNBool(kKeyAdsHidden, YES);
     vnOpenChatCollapse = ads;
 
+    // (v17) NSUserDefaults 에 저장된 삭제 (chatId, logId) 를 메모리 미디어 링에 전부 로드
+    //       (SQL GOT 리바인딩·DB 열기 전에 완료되어야 첫 화면부터 배지가 맞다).
+    vn_deleted_store_load();
+
     // (v4) 스플래시 지연 완화: constructor 에서는 꼭 필요한 것만 동기로 건다.
     //   ① SQLite GOT 리바인딩(GRDB/본문 두 이미지만) — DB 열기 전에 필요해서 여기서 꼭 한다.
     //   ② 광고 로더/콜백 무력화 — NSClassFromString 훅만. 로그·배열 할당 없음.
@@ -3448,11 +3595,13 @@ static void VanishInit(void) {
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
     dispatch_async(dispatch_get_main_queue(), ^{
         VNHookMediaBadge();
+        VNHookDeletion();          // (v17) 실시간 삭제 감지 훅 (notif · didDeletedMessage · deleteMenuAction)
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
-        VNLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@",
+        VNLog(@"[Vanish] ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
-              vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip");
+              vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip",
+              (unsigned long)vn_deleted_store_count());
     });
 }
