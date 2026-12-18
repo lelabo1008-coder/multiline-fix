@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v18 (이름 무관 logId 알림 포착 + UIAlertAction/Mimic 훅)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v19 (터치 말풍선 ID 추적 + '모두에게서 삭제' 즉시 영구 저장·배지 갱신)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -173,6 +173,21 @@
 //                        — UIAlertAction +actionWithTitle:style:handler: 스위즐 → title 에 "모두에게서 삭제" 또는
 //                          "삭제" 가 포함되고 handler 가 실행되면 `[Vanish][ui] alertAction title=…` (최대 40회).
 //                        — 설정 화면 버전 표기 "Vanish 1.8".
+//                  · v19: v18 실기기 로그에서 `[Vanish][ui] alertAction title=모두에게서 삭제` 가 정확히 포착 →
+//                        '모두에게서 삭제' 확인 버튼이 실제로 눌린 순간을 저장 지점으로 확정.
+//                        — UIWindow -sendEvent: 스위즐: event.type == UIEventTypeTouches 이고
+//                          UITouchPhaseBegan 인 터치가 있으면 touch.view 에서 슈퍼뷰 체인을 올라가
+//                          클래스명에 ChatBubble 또는 BubbleCell 이 포함된 가장 가까운 셀을 찾아
+//                          VNCellBubbleMessage → VNMediaRecordFromMessage 로 (chatId, logId, kind) 를
+//                          전역(vnLastTouchedChatId/LogId/Kind/Time)에 기억한다.
+//                          (kind 는 셀이나 현재 뷰컨트롤러 클래스명에 OpenChat 이 있으면 1)
+//                        — UIAlertAction +actionWithTitle:style:handler: 훅: title 에 '모두에게서 삭제' 가
+//                          포함되고 handler 가 실행되는 순간, 마지막 터치가 30초 이내이면
+//                          vn_persist_deleted_id(chat, log) + vn_trigger_badge_refresh()
+//                          (메인큐 즉시 + 0.15초 + 0.5초 뒤 한 번 더) + `[Vanish][ui] persisted self-delete …`.
+//                        — v18 의 [notif-chat]·[notif-logid]·[notif-loco]·[notif] 노이즈 로그와
+//                          MimicSubmenuHandler/deleteMenuAction 진단 훅 제거(삭제 알림 저장 경로는 유지).
+//                        — 설정 화면 버전 표기 "Vanish 1.9".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -2641,17 +2656,21 @@ static void VNHookMediaBadge(void) {
           NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView") ? @"ok" : @"missing");
 }
 
-#pragma mark - 2-c-2) (v17/v18) 실시간 삭제 감지 훅 (NSNotificationCenter · didDeletedMessage · deleteMenuAction · Mimic · UIAlertAction)
+#pragma mark - 2-c-2) (v17/v19) 삭제 감지 훅 (NSNotificationCenter · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
 
-static int vnNotifLogs = 0;
-static int vnNotifLocoLogs = 0;
-static int vnNotifLogIdLogs = 0;      // (v18) 이름 무관 logId 키 포착 ([notif-logid], 최대 40회)
-static int vnNotifChatLogs = 0;       // (v18) 채팅 관련 이름 + userInfo ([notif-chat], 최대 30회)
-static int vnHookLogs = 0;
-static int vnHookMissLogs = 0;
-static int vnDeleteMenuLogs = 0;
-static int vnMimicLogs = 0;           // (v18) MimicSubmenuHandler deleteAllActionBlock
 static int vnAlertActionLogs = 0;     // (v18) UIAlertAction handler 호출
+static int vnTouchLogs = 0;           // (v19) 터치된 말풍선 셀 기록 ([Vanish][ui] touch, 최대 20회)
+static int vnUiPersistLogs = 0;       // (v19) '모두에게서 삭제' 즉시 저장 ([Vanish][ui] persisted self-delete, 최대 40회)
+static int vnUiPersistMissLogs = 0;   // (v19) '모두에게서 삭제' 저장 건너뜀(최근 터치 없음, 최대 10회)
+
+// (v19) 마지막으로 터치(UITouchPhaseBegan)한 ChatBubbleCell 의 (chatId, logId, kind).
+//   '모두에게서 삭제' 확인 팝업(UIAlertController)을 누를 때는 팝업 위를 터치하므로 말풍선 셀이
+//   잡히지 않아 이 값이 덮어써지지 않고 그대로 유지된다.
+static long long vnLastTouchedChatId = 0;
+static long long vnLastTouchedLogId = 0;
+static int vnLastTouchedKind = 0;
+static NSTimeInterval vnLastTouchedTime = 0;   // [NSDate date].timeIntervalSince1970 (초)
+
 // (v18) NSNotificationCenter 내부가 다른 훅 메서드를 다시 부르는 경우(예: postNotification: →
 //   postNotificationName:object:userInfo:) 같은 알림을 두 번 기록/재귀하지 않도록 스레드별로
 //   처리 중인 알림 이름을 기억한다.
@@ -2689,108 +2708,15 @@ static long long vn_notif_chat_id(NSDictionary *ui) {
     return v;
 }
 
-static NSString *vn_notif_keys_text(NSDictionary *ui) {
-    if (!ui) return @"nil";
-    NSArray *keys = nil;
-    @try { keys = ui.allKeys; } @catch (NSException *e) { keys = nil; }
-    if (!keys) return @"nil";
-    NSString *t = [keys description];
-    if (t.length > 200) t = [t substringToIndex:200];
-    return t;
-}
-
-// (v18) userInfo 의 NSString 키 중 대소문자 무시 "logid" 를 포함하는 키가 있는지
-//   — logId / logID / serverLogId / messageLogId 모두 잡힌다.
-static BOOL vn_notif_has_logid_key(NSDictionary *ui) {
-    if (![ui isKindOfClass:[NSDictionary class]]) return NO;
-    @try {
-        for (id key in ui) {
-            if (![key isKindOfClass:[NSString class]]) continue;
-            if ([(NSString *)key rangeOfString:@"logid" options:NSCaseInsensitiveSearch].location != NSNotFound)
-                return YES;
-        }
-    } @catch (NSException *e) { return NO; }
-    return NO;
-}
-
-// (v18) [notif-chat] 진단에서 시스템 알림(UIKeyboard 등)을 제외한다.
-static BOOL vn_notif_is_system(NSString *nm) {
-    static NSArray<NSString *> *prefixes = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        prefixes = @[@"UIKeyboard", @"_UIKeyboard", @"UIText", @"UIApplication", @"UIScene", @"UIScreen",
-                     @"UIDevice", @"UIContentSizeCategory", @"UIAccessibility", @"NSProcessInfo",
-                     @"AVSystemController", @"AVAudioSession", @"MPNowPlaying", @"MPMusicPlayer",
-                     @"NSUserDefaults", @"UIWindow", @"UITableView", @"UICollectionView",
-                     @"UIMenuController", @"UIPasteboard", @"WebKit", @"NSExtensionHost"];
-    });
-    for (NSString *p in prefixes) {
-        if ([nm hasPrefix:p]) return YES;
-    }
-    if ([nm rangeOfString:@"Keyboard" options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
-    return NO;
-}
-
-// (v18) 이름에 msg/chat/del/sync/loco/rewr/blind 포함 여부(대소문자 무시).
-static BOOL vn_notif_name_has_chat_hint(NSString *nm) {
-    static NSArray<NSString *> *needles = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        needles = @[@"msg", @"chat", @"del", @"sync", @"loco", @"rewr", @"blind"];
-    });
-    for (NSString *n in needles) {
-        if ([nm rangeOfString:n options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
-// (v18) [notif-logid] 진단용 userInfo 요약(최대 500자).
-static NSString *vn_notif_ui_text(NSDictionary *ui) {
-    if (!ui) return @"nil";
-    NSString *t = nil;
-    @try { t = [ui description]; } @catch (NSException *e) { t = nil; }
-    if (!t) return @"(desc fail)";
-    if (t.length > 500) t = [[t substringToIndex:500] stringByAppendingString:@"…"];
-    return t;
-}
-
-// (v18) 알림 하나를 공통 처리 — postNotificationName:object:userInfo: /
-//   postNotificationName:object: / postNotification: 세 스위즐이 모두 여기로 들어온다.
+// (v17/v19) 알림 하나를 공통 처리 — 이름에 delete/rewrite/blind 가 있고 logId 가 있으면 영구 저장 + 배지 갱신.
+//   (v19) v18 의 [notif-logid]·[notif-chat]·[notif-loco]·[notif] 진단 로그는 노이즈라 제거했다.
+//   실제 저장은 vn_persist_deleted_id 의 `[Vanish][persist]` 로그로 확인한다.
 static void vn_notif_handle(NSString *nm, NSDictionary *ui) {
-    // ① (v18) 이름 필터 없이 logId 키 기반 포착 — 알림 이름이 무엇이든 최대 40회.
-    if (ui && __atomic_load_n(&vnNotifLogIdLogs, __ATOMIC_RELAXED) < 40 && vn_notif_has_logid_key(ui)) {
-        int k = __atomic_fetch_add(&vnNotifLogIdLogs, 1, __ATOMIC_RELAXED);
-        if (k < 40) VNLog(@"[Vanish][notif-logid] name=%@ keys=%@ userInfo=%@",
-                          nm ?: @"(nil)", vn_notif_keys_text(ui), vn_notif_ui_text(ui));
-    }
     if (!nm || nm.length == 0 || nm.length > 256) return;
-
-    // ② (v18) 이름에 msg/chat/del/sync/loco/rewr/blind 가 있고 userInfo 가 있으면 최대 30회
-    //   (UIKeyboard 같은 시스템 알림은 제외).
-    if (ui && __atomic_load_n(&vnNotifChatLogs, __ATOMIC_RELAXED) < 30 &&
-        !vn_notif_is_system(nm) && vn_notif_name_has_chat_hint(nm)) {
-        int k = __atomic_fetch_add(&vnNotifChatLogs, 1, __ATOMIC_RELAXED);
-        if (k < 30) VNLog(@"[Vanish][notif-chat] name=%@ keys=%@", nm, vn_notif_keys_text(ui));
-    }
-
-    // ③ (v17 유지) delete/rewrite/blind 이름 + logId → 영구 저장 + 배지 갱신.
     BOOL del = [nm rangeOfString:@"delete" options:NSCaseInsensitiveSearch].location != NSNotFound;
     BOOL rw  = [nm rangeOfString:@"rewrite" options:NSCaseInsensitiveSearch].location != NSNotFound;
     BOOL bl  = [nm rangeOfString:@"blind" options:NSCaseInsensitiveSearch].location != NSNotFound;
-    if (!(del || rw || bl)) {
-        BOOL sync = [nm rangeOfString:@"sync" options:NSCaseInsensitiveSearch].location != NSNotFound;
-        BOOL loco = [nm rangeOfString:@"loco" options:NSCaseInsensitiveSearch].location != NSNotFound;
-        if ((sync || loco) && ui) {
-            long long log = vn_notif_log_id(ui);
-            if (log > 0) {
-                int k = __atomic_fetch_add(&vnNotifLocoLogs, 1, __ATOMIC_RELAXED);
-                if (k < 20) VNLog(@"[Vanish][notif-loco] name=%@ keys=%@", nm, vn_notif_keys_text(ui));
-            }
-        }
-        return;
-    }
-    int k = __atomic_fetch_add(&vnNotifLogs, 1, __ATOMIC_RELAXED);
-    if (k < 40) VNLog(@"[Vanish][notif] name=%@ keys=%@", nm, vn_notif_keys_text(ui));
+    if (!(del || rw || bl)) return;
     long long log = vn_notif_log_id(ui);
     if (log > 0) {
         long long chat = vn_notif_chat_id(ui);
@@ -2844,7 +2770,7 @@ static void VNPostNotificationNameUserInfo(id self, SEL _cmd, id aName, id anObj
     vn_notif_leave(dup, saved);
 }
 
-// 1-b) (v18) -[NSNotificationCenter postNotificationName:object:] (userInfo 없음)
+// 1-b) -[NSNotificationCenter postNotificationName:object:] (userInfo 없음)
 static void VNPostNotificationNameObject(id self, SEL _cmd, id aName, id anObject) {
     IMP orig = VNOrigFor(self, _cmd);
     NSString *nm = [aName isKindOfClass:[NSString class]] ? (NSString *)aName : nil;
@@ -2857,7 +2783,7 @@ static void VNPostNotificationNameObject(id self, SEL _cmd, id aName, id anObjec
     vn_notif_leave(dup, saved);
 }
 
-// 1-c) (v18) -[NSNotificationCenter postNotification:] (NSNotification *)
+// 1-c) -[NSNotificationCenter postNotification:] (NSNotification *)
 //    Swift NotificationCenter.default.post(name:object:userInfo:) 가 이 경로를 타도 잡는다.
 static void VNPostNotificationObject(id self, SEL _cmd, id note) {
     IMP orig = VNOrigFor(self, _cmd);
@@ -2887,10 +2813,11 @@ static void VNPostNotificationObject(id self, SEL _cmd, id note) {
 }
 
 // 2) -didDeletedMessage: / -onNotifyLocoSyncDelete: / -onNotifyChatMessageDeleted:
-//    인자(NSNotification)의 userInfo 에서 chatId·logId 를 꺼내 영구 저장 + 배지 갱신 + hook 로그.
+//    인자(NSNotification)의 userInfo 에서 chatId·logId 를 꺼내 영구 저장 + 배지 갱신.
 static void vn_hook_notified_delete(id self, SEL _cmd, id arg, NSString *label) {
     IMP orig = VNOrigFor(self, _cmd);
     if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, arg);
+    (void)label;
     @try {
         NSDictionary *ui = nil;
         if ([arg isKindOfClass:[NSNotification class]]) ui = [(NSNotification *)arg userInfo];
@@ -2902,14 +2829,8 @@ static void vn_hook_notified_delete(id self, SEL _cmd, id arg, NSString *label) 
         long long log = vn_notif_log_id(ui);
         if (log > 0) {
             long long chat = vn_notif_chat_id(ui);
-            int k = __atomic_fetch_add(&vnHookLogs, 1, __ATOMIC_RELAXED);
-            if (k < 30) VNLog(@"[Vanish][hook] %@ chat=%lld log=%lld", label, chat, log);
             vn_persist_deleted_id(chat, log);
             vn_trigger_badge_refresh();
-        } else {
-            int k = __atomic_fetch_add(&vnHookMissLogs, 1, __ATOMIC_RELAXED);
-            if (k < 8) VNLog(@"[Vanish][hook] %@ no logId (arg %@)", label,
-                             arg ? NSStringFromClass(object_getClass(arg)) : @"nil");
         }
     } @catch (NSException *e) { }
 }
@@ -2924,50 +2845,81 @@ static void VNHookNotifyChatMessageDeleted(id self, SEL _cmd, id arg) {
     vn_hook_notified_delete(self, _cmd, arg, @"onNotifyChatMessageDeleted");
 }
 
-// 3) ChatMessageCellViewSubmenuHandler -deleteMenuAction: (보조 진단 — 저장하지 않는다.
-//    실제 삭제 완료는 didDeletedMessage: / postNotificationName: 시점에만 영구 저장)
-static void VNDeleteMenuAction(id self, SEL _cmd, id sender) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, sender);
+// 3) (v19) UIWindow -sendEvent: — 터치 시작 지점에서 말풍선 셀을 찾아 마지막 터치 ID 로 기록.
+//    (motionEnded:withEvent: 흔들기 훅과 같은 UIWindow 클래스)
+static UIView *VNFindBubbleCellFromView(UIView *view) {
+    UIView *v = view;
+    int guard = 0;
+    while (v && guard++ < 64) {
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if ([cn containsString:@"ChatBubble"] || [cn containsString:@"BubbleCell"]) return v;
+        v = v.superview;
+    }
+    return nil;
+}
+
+// 셀의 응답자 체인에서 UIViewController 를 찾는다(오픈채팅 판별용).
+static UIViewController *VNViewControllerForResponder(UIResponder *r) {
+    UIResponder *cur = r;
+    int guard = 0;
+    while (cur && guard++ < 64) {
+        if ([cur isKindOfClass:[UIViewController class]]) return (UIViewController *)cur;
+        cur = cur.nextResponder;
+    }
+    return nil;
+}
+
+static BOOL VNClassNameContains(id obj, NSString *needle) {
+    if (!obj || needle.length == 0) return NO;
+    const char *want = [needle UTF8String];
+    if (!want) return NO;
+    for (Class c = object_getClass(obj); c; c = class_getSuperclass(c)) {
+        const char *n = class_getName(c);
+        if (n && strstr(n, want) != NULL) return YES;
+    }
+    return NO;
+}
+
+static BOOL VNViewOrControllerIsOpenChat(UIView *cellView) {
+    if (VNClassNameContains(cellView, @"OpenChat")) return YES;
+    UIViewController *vc = VNViewControllerForResponder(cellView);
+    if (vc && VNClassNameContains(vc, @"OpenChat")) return YES;
+    return NO;
+}
+
+static void VNWindowSendEvent(id self, SEL _cmd, UIEvent *event) {
+    // 터치 시작(Began)은 원본 sendEvent 로 전달하기 전에 살핀다.
     @try {
-        if (__atomic_load_n(&vnDeleteMenuLogs, __ATOMIC_RELAXED) >= 20) return;
-        int k = __atomic_fetch_add(&vnDeleteMenuLogs, 1, __ATOMIC_RELAXED);
-        if (k >= 20) return;
-        id msg = VNIvarObject(self, "message");
-        long long chat = 0, log = 0;
-        int kind = 0;
-        NSString *why = nil;
-        BOOL ok = msg ? VNMediaRecordFromMessage(msg, &chat, &log, &kind, &why) : NO;
-        if (ok) {
-            VNLog(@"[Vanish][hook] deleteMenuAction chat=%lld log=%lld", chat, log);
-        } else {
-            VNLog(@"[Vanish][hook] deleteMenuAction record fail — %@ (msg %@)",
-                  msg ? (why ?: @"?") : @"no message",
-                  msg ? NSStringFromClass(object_getClass(msg)) : @"nil");
+        if (event && event.type == UIEventTypeTouches) {
+            NSSet<UITouch *> *touches = event.allTouches;
+            for (UITouch *t in touches) {
+                if (t.phase != UITouchPhaseBegan) continue;
+                UIView *cellView = VNFindBubbleCellFromView(t.view);
+                if (!cellView) continue;
+                id msg = VNCellBubbleMessage((UITableViewCell *)cellView);
+                if (!msg) continue;
+                long long chat = 0, log = 0;
+                int kind = 0;
+                NSString *why = nil;
+                if (!VNMediaRecordFromMessage(msg, &chat, &log, &kind, &why)) continue;
+                // kind: 0=일반, 1=오픈채팅 — 셀이나 현재 뷰컨트롤러 클래스명에 OpenChat 이 있으면 1
+                if (kind == 0 && VNViewOrControllerIsOpenChat(cellView)) kind = 1;
+                vnLastTouchedChatId = chat;
+                vnLastTouchedLogId = log;
+                vnLastTouchedKind = kind;
+                vnLastTouchedTime = [NSDate date].timeIntervalSince1970;
+                int k = __atomic_fetch_add(&vnTouchLogs, 1, __ATOMIC_RELAXED);
+                if (k < 20) VNLog(@"[Vanish][ui] touch chat=%lld log=%lld kind=%d", chat, log, kind);
+            }
         }
     } @catch (NSException *e) { }
-}
-
-// 4) (v18) ChatBubbleCell 신규 셀 핸들러 _TtC9KakaoTalk38ChatMessageCellViewMimicSubmenuHandler
-//    -deleteAllActionBlock / -setDeleteAllActionBlock: — 호출 시 진단 로그만 남긴다(최대 30회).
-static void *VNMimicDeleteAllBlockGet(id self, SEL _cmd) {
     IMP orig = VNOrigFor(self, _cmd);
-    void *r = NULL;
-    if (orig) r = ((void *(*)(id, SEL))orig)(self, _cmd);
-    int k = __atomic_fetch_add(&vnMimicLogs, 1, __ATOMIC_RELAXED);
-    if (k < 30) VNLog(@"[Vanish][hook] mimic deleteAllActionBlock");
-    return r;
+    if (orig) ((void (*)(id, SEL, UIEvent *))orig)(self, _cmd, event);
 }
 
-static void VNMimicDeleteAllBlockSet(id self, SEL _cmd, void *block) {
-    IMP orig = VNOrigFor(self, _cmd);
-    if (orig) ((void (*)(id, SEL, void *))orig)(self, _cmd, block);
-    int k = __atomic_fetch_add(&vnMimicLogs, 1, __ATOMIC_RELAXED);
-    if (k < 30) VNLog(@"[Vanish][hook] mimic deleteAllActionBlock");
-}
-
-// 5) (v18) UIAlertAction +actionWithTitle:style:handler: 스위즐 —
-//    title 에 "모두에게서 삭제" 또는 "삭제" 가 포함된 액션의 handler 가 실행되는 순간 로그(최대 40회).
+// 4) (v18/v19) UIAlertAction +actionWithTitle:style:handler: 스위즐 —
+//    title 에 "모두에게서 삭제" 가 포함되고 handler 가 실행되는 순간(사용자가 확인 버튼을 누른 순간),
+//    마지막으로 터치한 말풍선(30초 이내)을 영구 저장하고 배지를 갱신한다.
 typedef void (^VNAlertHandlerBlock)(UIAlertAction *action);
 typedef void *(*VNAlertActionIMP)(id, SEL, NSString *, NSInteger, VNAlertHandlerBlock);
 
@@ -2982,9 +2934,33 @@ static void *VNAlertActionWithTitle(id self, SEL _cmd, NSString *title, NSIntege
             ([title rangeOfString:@"모두에게서 삭제"].location != NSNotFound ||
              [title rangeOfString:@"삭제"].location != NSNotFound)) {
             NSString *t = [title copy] ?: @"";
+            BOOL selfDelete = ([t rangeOfString:@"모두에게서 삭제"].location != NSNotFound);
             wrapped = ^(UIAlertAction *action) {
                 int k = __atomic_fetch_add(&vnAlertActionLogs, 1, __ATOMIC_RELAXED);
                 if (k < 40) VNLog(@"[Vanish][ui] alertAction title=%@", t);
+                if (selfDelete) {
+                    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+                    long long chat = vnLastTouchedChatId;
+                    long long log = vnLastTouchedLogId;
+                    int kind = vnLastTouchedKind;
+                    if (log != 0 && vnLastTouchedTime > 0 && (now - vnLastTouchedTime) < 30.0) {
+                        vn_persist_deleted_id(chat, log);
+                        // 메인큐 즉시 + 0.15초(persist 내부) + 0.5초 뒤 한 번 더
+                        vn_trigger_badge_refresh();
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                            vn_trigger_badge_refresh();
+                        });
+                        int pk = __atomic_fetch_add(&vnUiPersistLogs, 1, __ATOMIC_RELAXED);
+                        if (pk < 40) VNLog(@"[Vanish][ui] persisted self-delete chat=%lld log=%lld kind=%d",
+                                           chat, log, kind);
+                        vnLastTouchedLogId = 0;   // 한 번 저장한 터치는 재사용하지 않는다
+                    } else {
+                        int mk = __atomic_fetch_add(&vnUiPersistMissLogs, 1, __ATOMIC_RELAXED);
+                        if (mk < 10) VNLog(@"[Vanish][ui] persisted self-delete skip — no recent touch (log=%lld age=%.1f)",
+                                           log, vnLastTouchedTime > 0 ? (now - vnLastTouchedTime) : -1.0);
+                    }
+                }
                 if (handler) handler(action);
             };
         }
@@ -3022,6 +2998,16 @@ static void vn_hook_nc_method(Class instCls, Class nc, const char *selName, IMP 
 }
 
 static void VNHookDeletion(void) {
+    // 0) (v19) UIWindow -sendEvent: — 터치 시작이 말풍선 셀 위이면 그 (chatId, logId, kind) 기록
+    //    (motionEnded:withEvent: 흔들기 훅과 같은 UIWindow 클래스)
+    Class winCls = NSClassFromString(@"UIWindow");
+    SEL sendSel = NSSelectorFromString(@"sendEvent:");
+    if (winCls && sendSel && class_getInstanceMethod(winCls, sendSel)) {
+        VNHookMethod(winCls, sendSel, (IMP)VNWindowSendEvent);
+        VNLog(@"[Vanish][hook] installed UIWindow sendEvent:");
+    } else {
+        VNLog(@"[Vanish][hook] skip UIWindow sendEvent:");
+    }
     // 1) (v17/v18) NSNotificationCenter 알림 훅 3종:
     //    postNotificationName:object:userInfo: + postNotificationName:object: + postNotification:
     Class nc = NSClassFromString(@"NSNotificationCenter");
@@ -3043,15 +3029,10 @@ static void VNHookDeletion(void) {
                               (IMP)VNHookNotifyLocoSyncDelete, "onNotifyLocoSyncDelete(thread)");
     vn_hook_selector_on_class("_TtC9KakaoTalk24BaseThreadViewController", "onNotifyChatMessageDeleted:",
                               (IMP)VNHookNotifyChatMessageDeleted, "onNotifyChatMessageDeleted(thread)");
-    // 3) 보조 진단
-    vn_hook_selector_on_class("_TtC9KakaoTalk33ChatMessageCellViewSubmenuHandler", "deleteMenuAction:",
-                              (IMP)VNDeleteMenuAction, "deleteMenuAction");
-    // 4) (v18) ChatBubbleCell 신규 셀 핸들러 — deleteAllActionBlock 접근자/세터 (없으면 skip)
-    vn_hook_selector_on_class("_TtC9KakaoTalk38ChatMessageCellViewMimicSubmenuHandler", "deleteAllActionBlock",
-                              (IMP)VNMimicDeleteAllBlockGet, "mimic deleteAllActionBlock");
-    vn_hook_selector_on_class("_TtC9KakaoTalk38ChatMessageCellViewMimicSubmenuHandler", "setDeleteAllActionBlock:",
-                              (IMP)VNMimicDeleteAllBlockSet, "mimic setDeleteAllActionBlock");
-    // 5) (v18) UIAlertAction +actionWithTitle:style:handler: — 클래스 메서드(메타클래스) 스위즐
+    // 3) (v19) v17/v18 진단 훅(ChatMessageCellViewSubmenuHandler deleteMenuAction:,
+    //    MimicSubmenuHandler deleteAllActionBlock)은 제거 — '모두에게서 삭제' 는
+    //    UIWindow sendEvent 터치 추적 + UIAlertAction 훅으로 처리한다.
+    // 4) (v18/v19) UIAlertAction +actionWithTitle:style:handler: — 클래스 메서드(메타클래스) 스위즐
     Class uaa = NSClassFromString(@"UIAlertAction");
     SEL uaaSel = NSSelectorFromString(@"actionWithTitle:style:handler:");
     Class uaaMeta = uaa ? object_getClass(uaa) : Nil;
@@ -3616,7 +3597,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.8";
+            cell.detailTextLabel.text = @"Vanish 1.9";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
@@ -3835,7 +3816,7 @@ static void VanishInit(void) {
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
     dispatch_async(dispatch_get_main_queue(), ^{
         VNHookMediaBadge();
-        VNHookDeletion();          // (v17/v18) 실시간 삭제 감지 훅 (notif 3종 · didDeletedMessage · deleteMenuAction · mimic · UIAlertAction)
+        VNHookDeletion();          // (v17/v19) 삭제 감지 훅 (notif 3종 · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
