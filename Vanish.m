@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v12 (진단 로그 유지 + 3가지 확정 수정)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v13 (미디어 배지 frame 기반 + 다음 프레임 재배치)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -91,6 +91,16 @@
 //                          VNHideAds 클래스명 기반(대소문자 무시) 광고 셀 숨김 훅을 추가
 //                          (TalkAppBase.BizboardCollectionCell / KakaoTalk.ChatsListAdCell / ChatListADCollectionCell).
 //                        — 설정 화면 버전 표기 "Vanish 1.2".
+//                  · v13: 사진·동영상 [삭제됨] 배지가 화면에 안 보이던 문제 수정 —
+//                        Auto Layout(제약) 대신 frame 기반(translatesAutoresizingMaskIntoConstraints=YES)
+//                        으로 cell.contentView 에 붙이고, willDisplayCell 에서 즉시 1회 + dispatch_async
+//                        메인큐 다음 틱(레이아웃 패스 후)에 한 번 더 좌표를 잡는다(셀 associated object 로
+//                        현재 logID 저장 → 재사용 시 다른 메시지면 무시).
+//                        targetRect: mv(MediaMessageCellView) bounds>20 → contentView 서브트리(depth≤5)의
+//                        가장 큰 UIImageView/Photo·Movie·MediaMessageCellView → Received/SentBubbleCell 폴백.
+//                        배지 54×20, x=maxX(target)-60, y=minY(target)+6 (클램프: x≥4, y≥2, x+bw≤width-4),
+//                        zPosition 9999 + bringSubviewToFront. 진단 로그 "[diag][badge] placed ..." 최대 6회.
+//                        — 설정 화면 버전 표기 "Vanish 1.3".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -1649,17 +1659,111 @@ static inline BOOL VNRectEmpty(CGRect r) {
     return (r.size.width <= 0.0 || r.size.height <= 0.0);
 }
 
-// 배지 기준 뷰: mediaContentBubbleView → mediaContentView → 말풍선 뷰 자체 순.
-static UIView *VNMediaBadgeAnchor(UIView *mv) {
-    NSArray<NSString *> *names = @[@"mediaContentBubbleView", @"mediaContentView"];
-    for (NSString *nm in names) {
-        id o = VNIvarObject(mv, nm.UTF8String);
-        if ([o isKindOfClass:[UIView class]]) {
-            UIView *v = (UIView *)o;
-            if (!VNRectEmpty(v.bounds) && [v isDescendantOfView:mv]) return v;
+// (v13) contentView 안에서 보이는(자신·상위 모두 hidden/alpha 아님) 뷰인지.
+static BOOL VNMediaBadgeVisibleIn(UIView *v, UIView *container) {
+    if (!v || !container) return NO;
+    for (UIView *p = v; p && p != container; p = p.superview) {
+        if (p.hidden || p.alpha <= 0.01) return NO;
+    }
+    return YES;
+}
+
+// (v13) 대상 뷰: contentView 서브트리(최대 depth 5)에서 width>40 && height>40 이고 hidden 이 아닌
+//   가장 큰 UIImageView (또는 PhotoMessageCellView / MovieMessageCellView / MediaMessageCellView).
+static UIView *VNMediaBadgeFindTarget(UIView *container) {
+    if (!container) return nil;
+    UIView *queue[256];
+    int depth[256];
+    int tail = 0;
+    queue[tail] = container; depth[tail] = 0; tail++;
+    UIView *best = nil;
+    CGFloat bestArea = 0.0;
+    for (int head = 0; head < tail && head < 256; head++) {
+        UIView *v = queue[head];
+        int d = depth[head];
+        if (v != container && v.bounds.size.width > 40.0 && v.bounds.size.height > 40.0
+            && VNMediaBadgeVisibleIn(v, container)) {
+            BOOL cand = [v isKindOfClass:[UIImageView class]];
+            if (!cand) {
+                NSString *cn = NSStringFromClass([v class]) ?: @"";
+                if ([cn containsString:@"PhotoMessageCellView"] ||
+                    [cn containsString:@"MovieMessageCellView"] ||
+                    [cn containsString:@"MediaMessageCellView"]) cand = YES;
+            }
+            if (cand) {
+                CGFloat area = v.bounds.size.width * v.bounds.size.height;
+                if (area > bestArea) { bestArea = area; best = v; }
+            }
+        }
+        if (d < 5) {
+            NSArray<UIView *> *subs = v.subviews;
+            NSUInteger n = subs.count;
+            if (n > 32) n = 32;
+            for (NSUInteger i = 0; i < n && tail < 256; i++) {
+                queue[tail] = subs[i];
+                depth[tail] = d + 1;
+                tail++;
+            }
         }
     }
-    return mv;
+    return best;
+}
+
+// (v13) 배지 좌표 계산 + 적용 (frame 기반). targetRect 를 돌려준다.
+//   우선순위: ① mv(MediaMessageCellView) bounds>20 → convertRect ② 큰 UIImageView/미디어 뷰
+//   ③ 폴백: ReceivedBubbleCell (56,8,60,20) / SentBubbleCell (width-72,8,60,20)
+static CGRect VNMediaBadgeLayout(UITableViewCell *cell, UIView *container, UIView *mv, UILabel *badge) {
+    const CGFloat bw = 54.0, bh = 20.0;
+    CGRect target = CGRectMake(0.0, 0.0, 0.0, 0.0);
+    BOOL found = NO;
+    if (mv && [mv isDescendantOfView:container] && mv.bounds.size.width > 20.0 && mv.bounds.size.height > 20.0) {
+        CGRect r = [mv convertRect:mv.bounds toView:container];
+        if (!VNRectEmpty(r) && r.size.width >= 20.0 && r.size.height >= 20.0) { target = r; found = YES; }
+    }
+    if (!found) {
+        UIView *t = VNMediaBadgeFindTarget(container);
+        if (t) {
+            CGRect r = [t convertRect:t.bounds toView:container];
+            if (!VNRectEmpty(r) && r.size.width >= 20.0 && r.size.height >= 20.0) { target = r; found = YES; }
+        }
+    }
+    if (!found) {
+        CGFloat cw = container.bounds.size.width;
+        NSString *cn = NSStringFromClass([cell class]) ?: @"";
+        if ([cn containsString:@"Sent"]) target = CGRectMake(cw - 72.0, 8.0, 60.0, 20.0);
+        else target = CGRectMake(56.0, 8.0, 60.0, 20.0);
+    }
+    CGFloat x = CGRectGetMaxX(target) - bw - 6.0;
+    CGFloat y = CGRectGetMinY(target) + 6.0;
+    CGFloat maxX = container.bounds.size.width - 4.0 - bw;
+    if (x > maxX) x = maxX;
+    if (x < 4.0) x = 4.0;
+    if (y < 2.0) y = 2.0;
+    badge.frame = CGRectMake(x, y, bw, bh);
+    return target;
+}
+
+static int vnDiagBadgePlacedLogs = 0;    // (v13) 진단 — "[diag][badge] placed ..." 최대 6회
+
+// (v13) frame 기반 배지 배치 + 진단 로그 1줄(최대 6회).
+static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv) {
+    UIView *container = cell ? cell.contentView : nil;
+    if (!container || !badge) return;
+    if (badge.superview != container) [container addSubview:badge];
+    CGRect target = VNMediaBadgeLayout(cell, container, mv, badge);
+    badge.hidden = NO;
+    badge.alpha = 1.0;
+    badge.layer.zPosition = 9999.0;
+    [container bringSubviewToFront:badge];
+    if (vnDiagBadgePlacedLogs < 6) {
+        vnDiagBadgePlacedLogs++;
+        CGRect f = badge.frame;
+        CGSize cs = container.bounds.size;
+        VNDiagAdd([NSString stringWithFormat:@"[diag][badge] placed frame=(%.0f,%.0f,%.0f,%.0f) targetRect=(%.0f,%.0f,%.0f,%.0f) container=(%.0f,%.0f) win=%d",
+                   f.origin.x, f.origin.y, f.size.width, f.size.height,
+                   target.origin.x, target.origin.y, target.size.width, target.size.height,
+                   cs.width, cs.height, (container.window != nil) ? 1 : 0]);
+    }
 }
 
 // (v7) 안전 진단 로그 — media view nil 최대 2회 + record fail 최대 4회 = 합계 6회.
@@ -1753,6 +1857,7 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     }
     if (!msg) {
         if (oldBadge) oldBadge.hidden = YES;
+        objc_setAssociatedObject(cell, &kVNMediaBadgeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (vnMediaNoViewLogs < 2) {
             vnMediaNoViewLogs++;
             VNLog(@"[Vanish][badge] media view nil — cell %@ (bubble %@)",
@@ -1762,63 +1867,58 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     }
     if (!hit) {
         if (oldBadge) oldBadge.hidden = YES;     // 셀 재사용: 다른 메시지에 잘못 뜨지 않도록 즉시 숨김
+        objc_setAssociatedObject(cell, &kVNMediaBadgeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
 
     UIView *container = cell.contentView;
     if (!container) return;
 
-    // v12: 기준 뷰(anchor) — 말풍선/미디어 뷰를 우선하되 반드시 contentView 의 서브트리에 있어야 한다.
-    //   anchor.topAnchor + 6, anchor.trailingAnchor - 8 에 Auto Layout 으로 고정하므로
-    //   willDisplayCell 시점에 frame 이 0 이어도 레이아웃 패스 때 말풍선 우상단 안쪽에 뜬다.
-    UIView *anchor = nil;
-    if (mv && [mv isDescendantOfView:container]) {
-        UIView *a = VNMediaBadgeAnchor(mv);
-        if (a && [a isDescendantOfView:container]) anchor = a;
-        else anchor = mv;
+    // (v13) frame 기반 배지 — Auto Layout 제약을 쓰지 않고 translatesAutoresizingMaskIntoConstraints = YES 로
+    //   willDisplayCell 시점에 즉시 1회 배치하고, 레이아웃 패스가 끝난 다음 메인큐 틱에 한 번 더 좌표를 잡는다.
+    UILabel *badge = oldBadge;
+    if (!badge) {
+        badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 54.0, 20.0)];
+        badge.text = @" [삭제됨] ";
+        badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+        badge.textColor = [UIColor whiteColor];
+        badge.backgroundColor = [UIColor colorWithRed:0.86 green:0.14 blue:0.14 alpha:0.92];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.adjustsFontSizeToFitWidth = YES;
+        badge.minimumScaleFactor = 0.7;
+        badge.layer.cornerRadius = 6.0;
+        badge.layer.masksToBounds = YES;
+        badge.layer.zPosition = 9999.0;
+        badge.userInteractionEnabled = NO;
+        badge.tag = VN_MEDIA_BADGE_TAG;
+        badge.isAccessibilityElement = YES;
+        badge.accessibilityLabel = @"삭제된 메시지";
+        badge.translatesAutoresizingMaskIntoConstraints = YES;
+        badge.hidden = YES;
+        [container addSubview:badge];
     }
-    if (!anchor) {
-        id cv2 = VNIvarObject(cell, "chatContentView");
-        if ([cv2 isKindOfClass:[UIView class]] && [(UIView *)cv2 isDescendantOfView:container]) {
-            anchor = (UIView *)cv2;
-        }
-    }
-    if (!anchor) anchor = container;
+    // (v13) 셀 재사용 대비: 이 셀에 현재 그릴 logID 를 associated object 로 기록.
+    objc_setAssociatedObject(cell, &kVNMediaBadgeKey, @(log), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    // 재사용·다른 anchor 대비: 이전 배지와 그 제약을 제거한 뒤 새로 만든다(제약 충돌 방지).
-    if (oldBadge) [oldBadge removeFromSuperview];
-
-    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    badge.text = @" [삭제됨] ";
-    badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
-    badge.textColor = [UIColor whiteColor];
-    badge.backgroundColor = [UIColor colorWithRed:0.86 green:0.14 blue:0.14 alpha:0.92];
-    badge.textAlignment = NSTextAlignmentCenter;
-    badge.layer.cornerRadius = 6.0;
-    badge.layer.masksToBounds = YES;
-    badge.layer.zPosition = 999.0;
-    badge.userInteractionEnabled = NO;
-    badge.tag = VN_MEDIA_BADGE_TAG;
-    badge.isAccessibilityElement = YES;
-    badge.accessibilityLabel = @"삭제된 메시지";
-    badge.translatesAutoresizingMaskIntoConstraints = NO;
-    badge.hidden = NO;
-    [container addSubview:badge];
-    [container bringSubviewToFront:badge];
-
-    [badge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [badge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    NSLayoutConstraint *topC = [badge.topAnchor constraintEqualToAnchor:anchor.topAnchor constant:6.0];
-    NSLayoutConstraint *trailC = [badge.trailingAnchor constraintEqualToAnchor:anchor.trailingAnchor constant:-8.0];
-    [NSLayoutConstraint activateConstraints:@[topC, trailC]];
-    // 컨테이너 밖으로 넘치지 않게(가로) — 낮은 우선순위라 말풍선 위치를 방해하지 않는다.
-    NSLayoutConstraint *leadC = [badge.leadingAnchor constraintGreaterThanOrEqualToAnchor:container.leadingAnchor constant:4.0];
-    leadC.priority = 750.0;
-    leadC.active = YES;
+    VNMediaBadgePlace(cell, badge, mv);
 
     int n = __atomic_fetch_add(&vnMediaBadgeShown, 1, __ATOMIC_RELAXED);
-    if (n < 6) VNLog(@"[Vanish][badge] media badge shown (kind %d, chat %lld, log %lld, target contentView/%@)",
-                     kind, chat, log, (anchor == container) ? @"contentView" : NSStringFromClass([anchor class]));
+    if (n < 6) VNLog(@"[Vanish][badge] media badge shown (kind %d, chat %lld, log %lld, frame badge)", kind, chat, log);
+
+    // (v13) 레이아웃 패스 이후 한 번 더 — 셀 재사용으로 logID 가 바뀌었으면 무시.
+    UITableViewCell *keepCell = cell;
+    long long expectLog = log;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!keepCell) return;
+        id cur = objc_getAssociatedObject(keepCell, &kVNMediaBadgeKey);
+        if (![cur isKindOfClass:[NSNumber class]] || [(NSNumber *)cur longLongValue] != expectLog) return;
+        UIView *cv2 = keepCell.contentView;
+        if (!cv2) return;
+        UILabel *b2 = VNMediaBadgeExistingLabel(keepCell);
+        if (!b2 || b2.hidden) return;
+        UIView *mv2 = VNFindMediaCellView((UIView *)keepCell);
+        VNMediaBadgePlace(keepCell, b2, mv2);
+    });
 }
 
 static void VNChatWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell,
@@ -2393,7 +2493,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.2";
+            cell.detailTextLabel.text = @"Vanish 1.3";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
