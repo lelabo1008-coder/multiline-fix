@@ -1733,8 +1733,8 @@ static CGRect VNMediaBadgeLayout(UITableViewCell *cell, UIView *container, UIVie
         if ([cn containsString:@"Sent"]) target = CGRectMake(cw - 72.0, 8.0, 60.0, 20.0);
         else target = CGRectMake(56.0, 8.0, 60.0, 20.0);
     }
-    CGFloat x = CGRectGetMaxX(target) - bw - 6.0;
-    CGFloat y = CGRectGetMinY(target) + 6.0;
+    CGFloat x = target.origin.x + target.size.width - bw - 6.0;
+    CGFloat y = target.origin.y + 6.0;
     CGFloat maxX = container.bounds.size.width - 4.0 - bw;
     if (x > maxX) x = maxX;
     if (x < 4.0) x = 4.0;
