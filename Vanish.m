@@ -128,6 +128,17 @@
 //                          thread-local 재진입 가드로 우회해 SELECT chatId, serverLogId FROM Message WHERE ID=? 조회.
 //                          등록 후 메인큐에서 보이는 채팅방 BubbleCell 들의 VNMediaBadgeUpdate 를 다음 프레임에 재실행.
 //                        — 설정 화면 버전 표기 "Vanish 1.5".
+//                  · v16: v15 실기기 로그에서 UPDATE "Message" 훅은 걸렸으나 SendingMessage 의
+//                        INSERT/UPDATE 가 vnUpdBindLogs 120회를 전부 소진해 UPDATE "Message" bind 값이 잘림.
+//                        — vn_sql_write_diag_kind(): 첫 키워드(INSERT/UPDATE) + [OR …] + [INTO] + [schema.]테이블을
+//                          정확히 파싱해 UPDATE "Message"/UPDATE "OpenChatMessage"/INSERT "DeletedMessage"
+//                          (따옴표·대소문자 무관)만 허용. SendingMessage·ChatUnreadInfo·INSERT "Message" 전면 제외.
+//                        — WRITE bind/text 최대 200회(vnUpdBindLogs), SQL 미리보기는 짧은 라벨(예: "UPDATE Message").
+//                          WRITE seen 은 %.600s 유지, 진단 링버퍼 VN_DIAG_MAX 120 → 240.
+//                        — vn_bind_impl / vn_bind_text_impl 에서 UPDATE "Message" 의 status#3·supplement#5·
+//                          type2#7·extraInfo#12(+ serverLogId#14·type#15·chatId#21·id#32) 값을
+//                          "UPDATE Message field <name>(#i) = …" 로 라벨을 붙여 기록(최대 120회, vnUpdFieldLogs).
+//                        — 설정 화면 버전 표기 "Vanish 1.6".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -177,8 +188,9 @@ static IMP VNAddOverride(Class cls, SEL sel, IMP newIMP);   // 아래(흔들기 
 
 #pragma mark - 0) 진단 로그 링 버퍼 (v11 진단 로그판)
 
-// 인메모리 링 버퍼 — 최대 120줄(타임스탬프 없이 간결하게). 흔들기 메뉴 [진단 로그 복사] 로 꺼내 본다.
-#define VN_DIAG_MAX 120
+// 인메모리 링 버퍼 — 최대 240줄(타임스탬프 없이 간결하게). 흔들기 메뉴 [진단 로그 복사] 로 꺼내 본다.
+// (v16) WRITE bind/text 최대 200회 로그가 링에서 잘리지 않도록 120 → 240.
+#define VN_DIAG_MAX 240
 
 static pthread_mutex_t vnDiagLock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSString *> *vnDiagLines = nil;
@@ -466,7 +478,8 @@ static int vnBindNeutralized = 0;
 static int vnTypePredicateRewrites = 0;
 static int vnTypePredicateLogs = 0;
 static int vnUpdLogs = 0;               // (v15) UPDATE "Message"/"OpenChatMessage"·INSERT "DeletedMessage" prepare 로그 최대 30회
-static int vnUpdBindLogs = 0;           // (v15) WRITE SQL bind 값 로그 최대 120회
+static int vnUpdBindLogs = 0;           // (v16) WRITE SQL bind 값 로그 최대 200회
+static int vnUpdFieldLogs = 0;          // (v16) UPDATE "Message" 필드 라벨 로그 최대 120회
 static int vnUpdParseLogs = 0;          // (v15) UPDATE 훅 파싱 로그 최대 8회
 static int vnUpdMediaLogs = 0;          // (v15) UPDATE 로 등록한 삭제 미디어 로그 최대 20회
 static int vnUpdLookupFailLogs = 0;     // (v15) UPDATE id 조회 실패 로그 최대 4회
@@ -863,23 +876,7 @@ static const char *vn_stmt_sql(vn_lane *L, sqlite3_stmt *stmt) {
     return L->sql(stmt);
 }
 
-// (v15) 진단 대상 WRITE SQL 판별 — "Message" 테이블만 (ChatUnreadInfo 노이즈 제외)
-//   · UPDATE "Message" / UPDATE "OpenChatMessage"  (대소문자 무시, 따옴표 포함)
-//   · INSERT INTO "DeletedMessage"
-static BOOL vn_sql_is_update_message(const char *sql, size_t n) {
-    if (!sql || n == 0 || n > (1u << 20)) return NO;
-    if (!vn_has_ci(sql, n, "update")) return NO;
-    if (vn_has_ci(sql, n, "\"message\"")) return YES;
-    if (vn_has_ci(sql, n, "\"openchatmessage\"")) return YES;
-    return NO;
-}
-
-static BOOL vn_sql_is_write_diag(const char *sql, size_t n) {
-    if (!sql || n == 0 || n > (1u << 20)) return NO;
-    if (vn_sql_is_update_message(sql, n)) return YES;
-    if (vn_has_ci(sql, n, "insert") && vn_has_ci(sql, n, "deletedmessage")) return YES;
-    return NO;
-}
+// (v16) 진단 대상 WRITE SQL 판별은 아래 vn_sql_write_diag_kind() 로 옮겼다(키워드·테이블 정확 매칭).
 
 // ─────────────────────────────────────────────────────────────────────────
 // (v15) UPDATE "Message"/"OpenChatMessage" 훅
@@ -934,6 +931,115 @@ static BOOL vn_sql_word_eq(const char *w, size_t wl, const char *lower) {
         if (vn_lc((unsigned char)w[i]) != lower[i]) return NO;
     }
     return YES;
+}
+
+// (v16) SQL 식별자 하나("…" 따옴표 또는 일반)를 읽어 out 에 널 종료로 담고 pos 를 다음으로 전진.
+static BOOL vn_sql_next_ident(const char *sql, size_t n, size_t *pos, char *out, size_t outsz) {
+    if (!sql || !pos || !out || outsz == 0) return NO;
+    size_t i = *pos;
+    while (i < n && isspace((unsigned char)sql[i])) i++;
+    if (i >= n) return NO;
+    size_t tl = 0;
+    if (sql[i] == '"') {
+        size_t j = i + 1;
+        while (j < n) {
+            if (sql[j] == '"') {
+                if (j + 1 < n && sql[j + 1] == '"') {
+                    if (tl + 1 < outsz) out[tl++] = '"';
+                    j += 2;
+                    continue;
+                }
+                break;
+            }
+            if (tl + 1 < outsz) out[tl++] = sql[j];
+            j++;
+        }
+        if (j >= n) return NO;
+        i = j + 1;
+    } else {
+        size_t j = i;
+        while (j < n && vn_sql_ident_char(sql[j])) {
+            if (tl + 1 < outsz) out[tl++] = sql[j];
+            j++;
+        }
+        if (j == i) return NO;
+        i = j;
+    }
+    out[tl] = '\0';
+    *pos = i;
+    return YES;
+}
+
+// [schema.]table — 점이 있으면 마지막 식별자를 테이블 이름으로 읽는다.
+static BOOL vn_sql_read_table(const char *sql, size_t n, size_t *pos, char *out, size_t outsz) {
+    char first[128];
+    if (!vn_sql_next_ident(sql, n, pos, first, sizeof(first))) return NO;
+    size_t i = *pos;
+    while (i < n && isspace((unsigned char)sql[i])) i++;
+    if (i < n && sql[i] == '.') {
+        i++;
+        *pos = i;
+        return vn_sql_next_ident(sql, n, pos, out, outsz);
+    }
+    *pos = i;
+    size_t fl = strlen(first);
+    if (fl >= outsz) fl = outsz - 1;
+    memcpy(out, first, fl);
+    out[fl] = '\0';
+    return YES;
+}
+
+// (v16) 진단 대상 WRITE SQL 을 엄격 판별한다.
+//   반환: 0 = 대상 아님, 1 = UPDATE "Message", 2 = UPDATE "OpenChatMessage", 3 = INSERT [INTO] "DeletedMessage"
+//   · SendingMessage / ChatUnreadInfo 는 어떤 형태로도 제외.
+//   · INSERT INTO "Message" 도 제외(오직 위 세 가지 + 대소문자/따옴표/스키마 접두 없는 형태만).
+static int vn_sql_write_diag_kind(const char *sql, size_t n) {
+    if (!sql || n == 0 || n > (1u << 20)) return 0;
+    if (vn_has_ci(sql, n, "sendingmessage")) return 0;
+    if (vn_has_ci(sql, n, "chatunreadinfo")) return 0;
+    size_t i = 0;
+    while (i < n && isspace((unsigned char)sql[i])) i++;
+    size_t ks = i;
+    while (i < n && vn_sql_ident_char(sql[i])) i++;
+    size_t kl = i - ks;
+    if (kl == 0 || kl > 16) return 0;
+    BOOL isUpd = vn_sql_word_eq(sql + ks, kl, "update");
+    BOOL isIns = (!isUpd && vn_sql_word_eq(sql + ks, kl, "insert"));
+    if (!isUpd && !isIns) return 0;
+    char w[128];
+    // OR <conflict> (선택)
+    size_t j = i;
+    if (vn_sql_next_ident(sql, n, &j, w, sizeof(w)) && vn_sql_word_eq(w, strlen(w), "or")) {
+        if (vn_sql_next_ident(sql, n, &j, w, sizeof(w))) i = j;
+    }
+    if (isIns) {
+        // INSERT [OR …] [INTO] table
+        j = i;
+        if (vn_sql_next_ident(sql, n, &j, w, sizeof(w)) && vn_sql_word_eq(w, strlen(w), "into")) i = j;
+    }
+    char table[128];
+    if (!vn_sql_read_table(sql, n, &i, table, sizeof(table))) return 0;
+    if (isUpd) {
+        if (vn_sql_word_eq(table, strlen(table), "message")) return 1;
+        if (vn_sql_word_eq(table, strlen(table), "openchatmessage")) return 2;
+        return 0;
+    }
+    if (vn_sql_word_eq(table, strlen(table), "deletedmessage")) return 3;
+    return 0;
+}
+
+static BOOL vn_sql_is_write_diag(const char *sql, size_t n) {
+    return vn_sql_write_diag_kind(sql, n) != 0;
+}
+
+// (v16) WRITE 로그 각 줄에 붙는 짧은 SQL 라벨(가독성용).
+static const char *vn_sql_write_diag_label(int kind) {
+    switch (kind) {
+        case 1: return "UPDATE Message";
+        case 2: return "UPDATE OpenChatMessage";
+        case 3: return "INSERT DeletedMessage";
+    }
+    return "WRITE";
 }
 
 // UPDATE [OR <conflict>] [schema.]table SET ... [WHERE ...] 에서
@@ -1466,16 +1572,46 @@ static void vn_upd_bind_check(vn_lane *L, sqlite3_stmt *stmt, int idx, long long
     vn_trigger_badge_refresh();
 }
 
+// (v16) UPDATE "Message" 필드 라벨 로그 — v15 실기기 SQL 의 SET 절 파라미터 순서 기준.
+//   #3 status, #5 supplement, #7 type2, #12 extraInfo, #14 serverLogId, #15 type, #21 chatId, #32 id.
+//   bind_int64 / bind_text 양쪽에서 호출해 무엇이 바인드되는지 이름을 붙여 찍는다(최대 120회).
+static void vn_upd_field_log(int diagKind, int idx, long long ival, const char *text, int textLen) {
+    if (diagKind != 1) return;                 // UPDATE "Message" 만
+    const char *name = NULL;
+    switch (idx) {
+        case 3:  name = "status"; break;
+        case 5:  name = "supplement"; break;
+        case 7:  name = "type2"; break;
+        case 12: name = "extraInfo"; break;
+        case 14: name = "serverLogId"; break;
+        case 15: name = "type"; break;
+        case 21: name = "chatId"; break;
+        case 32: name = "id"; break;
+        default: return;
+    }
+    int k = __atomic_fetch_add(&vnUpdFieldLogs, 1, __ATOMIC_RELAXED);
+    if (k >= 120) return;
+    if (text) {
+        int lim = (textLen >= 0 && textLen < 60) ? textLen : 60;
+        VNLog(@"[Vanish][SQL] UPDATE Message field %s(#%d) = \"%.*s\"", name, idx, lim, text);
+    } else {
+        VNLog(@"[Vanish][SQL] UPDATE Message field %s(#%d) = %lld", name, idx, ival);
+    }
+}
+
 static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value) {
     if (!L->bind_int64) return 0;
     // (v15) UPDATE "Message"/"OpenChatMessage" type 0x4000 감지 → 미디어 등록 + 화면 갱신
     if (stmt) vn_upd_bind_check(L, stmt, idx, value);
-    // (v15) 진단: WRITE SQL(UPDATE "Message"/"OpenChatMessage" / INSERT "DeletedMessage") bind_int64 값 (최대 120회)
-    if (stmt && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 120) {
+    // (v16) 진단: WRITE SQL(UPDATE "Message"/"OpenChatMessage", INSERT "DeletedMessage" 만;
+    //       SendingMessage·ChatUnreadInfo·INSERT "Message" 제외) bind_int64 값 (최대 200회)
+    if (stmt && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 200) {
         const char *ws = vn_stmt_sql(L, stmt);
-        if (ws && vn_sql_is_write_diag(ws, strlen(ws))) {
+        int dk = ws ? vn_sql_write_diag_kind(ws, strlen(ws)) : 0;
+        if (dk) {
             int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
-            if (wk < 120) VNLog(@"[Vanish][SQL] WRITE bind #%d = %lld (%.100s)", idx, value, ws);
+            if (wk < 200) VNLog(@"[Vanish][SQL] WRITE %s bind #%d = %lld", vn_sql_write_diag_label(dk), idx, value);
+            vn_upd_field_log(dk, idx, value, NULL, -1);
         }
     }
     if (value == 0x4000 && vnProjectionEnabled && stmt) {
@@ -1492,18 +1628,20 @@ static int vn_bind_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, long long value
     return L->bind_int64(stmt, idx, value);
 }
 
-// (v15) 진단: WRITE SQL 의 sqlite3_bind_text 값 로그(최대 120회, vnUpdBindLogs 공유)
+// (v16) 진단: WRITE SQL 의 sqlite3_bind_text 값 로그(최대 200회, vnUpdBindLogs 공유)
 static int vn_bind_text_impl(vn_lane *L, sqlite3_stmt *stmt, int idx, const char *text, int nByte,
                              void (*destructor)(void *)) {
     if (!L->bind_text) return 0;
-    if (stmt && text && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 120) {
+    if (stmt && text && __atomic_load_n(&vnUpdBindLogs, __ATOMIC_RELAXED) < 200) {
         const char *ws = vn_stmt_sql(L, stmt);
-        if (ws && vn_sql_is_write_diag(ws, strlen(ws))) {
+        int dk = ws ? vn_sql_write_diag_kind(ws, strlen(ws)) : 0;
+        if (dk) {
             int wk = __atomic_fetch_add(&vnUpdBindLogs, 1, __ATOMIC_RELAXED);
-            if (wk < 120) {
+            if (wk < 200) {
                 int lim = (nByte >= 0 && nByte < 100) ? nByte : 100;
-                VNLog(@"[Vanish][SQL] WRITE text #%d = \"%.*s\" (%.100s)", idx, lim, text, ws);
+                VNLog(@"[Vanish][SQL] WRITE %s text #%d = \"%.*s\"", vn_sql_write_diag_label(dk), idx, lim, text);
             }
+            vn_upd_field_log(dk, idx, 0, text, nByte);
         }
     }
     return L->bind_text(stmt, idx, text, nByte, destructor);
@@ -3095,7 +3233,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.5";
+            cell.detailTextLabel.text = @"Vanish 1.6";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
