@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v19 (터치 말풍선 ID 추적 + '모두에게서 삭제' 즉시 영구 저장·배지 갱신)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v20 (VNFindBubbleCellFromView 셀 판별 수정 + 좌표 기반 visibleCells 폴백 + UIWindow 서브클래스 sendEvent 훅)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -188,6 +188,19 @@
 //                        — v18 의 [notif-chat]·[notif-logid]·[notif-loco]·[notif] 노이즈 로그와
 //                          MimicSubmenuHandler/deleteMenuAction 진단 훅 제거(삭제 알림 저장 경로는 유지).
 //                        — 설정 화면 버전 표기 "Vanish 1.9".
+//                  · v20: v19 실기기 로그에서 `[Vanish][ui] alertAction title=모두에게서 삭제` 는 찍혔지만
+//                        `[Vanish][ui] touch` 가 하나도 없음 → VNFindBubbleCellFromView 가 슈퍼뷰 체인을
+//                        올라가다 이름에 ChatBubble 이 들어간 내부 UIView(ChatBubble.BubbleStatusStackView 등)에서
+//                        조기 반환 → VNCellBubbleMessage 실패.
+//                        — VNFindBubbleCellFromView: UITableViewCell/UICollectionViewCell 이면서 클래스명에
+//                          BubbleCell 또는 ChatBubble 이 들어간 뷰만 셀로 인정하고 계속 올라간다.
+//                        — VNWindowSendEvent: 셀을 못 찾으면 좌표 기반 폴백 — UIWindow 서브뷰 트리의
+//                          UITableView/UICollectionView visibleCells 중 터치 좌표를 품은 BubbleCell 을 찾는다
+//                          (팝업·버튼(UIControl) 위 터치는 건너뜀).
+//                        — UIWindow 서브클래스가 sendEvent: 를 재정의해도 잡히도록 VNHookDeletion 에서
+//                          UIApplication.windows + connectedScenes(UIWindowScene.windows) 의 실제 클래스를 훅하고,
+//                          창/씬 알림·첫 터치에서도 새 창 클래스를 훅한다.
+//                        — 설정 화면 버전 표기 "Vanish 2.0".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -2656,7 +2669,7 @@ static void VNHookMediaBadge(void) {
           NSClassFromString(@"_TtC9KakaoTalk20MediaMessageCellView") ? @"ok" : @"missing");
 }
 
-#pragma mark - 2-c-2) (v17/v19) 삭제 감지 훅 (NSNotificationCenter · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
+#pragma mark - 2-c-2) (v17/v19/v20) 삭제 감지 훅 (NSNotificationCenter · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
 
 static int vnAlertActionLogs = 0;     // (v18) UIAlertAction handler 호출
 static int vnTouchLogs = 0;           // (v19) 터치된 말풍선 셀 기록 ([Vanish][ui] touch, 최대 20회)
@@ -2753,6 +2766,17 @@ static void vn_notif_leave(BOOL dup, const char *saved) {
     vnNotifDepth--;
 }
 
+// (v20) UIWindow 서브클래스 sendEvent: 훅 스캔 (정의는 아래 3) 절)
+static int VNScanWindowSubclasses(void);
+
+// (v20) 창/씬 관련 알림(UIWindowDidBecomeKey 등)이 올 때 새로 뜬 창의 실제 클래스도 훅한다.
+static void vnMaybeScanWindows(NSString *nm) {
+    if (nm.length == 0 || ![NSThread isMainThread]) return;
+    if ([nm rangeOfString:@"Window" options:NSCaseInsensitiveSearch].location == NSNotFound &&
+        [nm rangeOfString:@"Scene" options:NSCaseInsensitiveSearch].location == NSNotFound) return;
+    VNScanWindowSubclasses();
+}
+
 // 1-a) -[NSNotificationCenter postNotificationName:object:userInfo:]
 //    (Swift NotificationCenter.post 도 이 ObjC 메서드로 내려온다.)
 static void VNPostNotificationNameUserInfo(id self, SEL _cmd, id aName, id anObject, id aUserInfo) {
@@ -2763,6 +2787,7 @@ static void VNPostNotificationNameUserInfo(id self, SEL _cmd, id aName, id anObj
     @try {
         if (orig) ((void (*)(id, SEL, id, id, id))orig)(self, _cmd, aName, anObject, aUserInfo);
         if (!dup) {
+            vnMaybeScanWindows(nm);
             NSDictionary *ui = [aUserInfo isKindOfClass:[NSDictionary class]] ? (NSDictionary *)aUserInfo : nil;
             vn_notif_handle(nm, ui);
         }
@@ -2778,7 +2803,7 @@ static void VNPostNotificationNameObject(id self, SEL _cmd, id aName, id anObjec
     BOOL dup = vn_notif_enter(nm, saved);
     @try {
         if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, aName, anObject);
-        if (!dup) vn_notif_handle(nm, nil);
+        if (!dup) { vnMaybeScanWindows(nm); vn_notif_handle(nm, nil); }
     } @catch (NSException *e) { }
     vn_notif_leave(dup, saved);
 }
@@ -2807,7 +2832,7 @@ static void VNPostNotificationObject(id self, SEL _cmd, id note) {
     BOOL dup = vn_notif_enter(nm, saved);
     @try {
         if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, note);
-        if (!dup) vn_notif_handle(nm, ui);
+        if (!dup) { vnMaybeScanWindows(nm); vn_notif_handle(nm, ui); }
     } @catch (NSException *e) { }
     vn_notif_leave(dup, saved);
 }
@@ -2845,17 +2870,164 @@ static void VNHookNotifyChatMessageDeleted(id self, SEL _cmd, id arg) {
     vn_hook_notified_delete(self, _cmd, arg, @"onNotifyChatMessageDeleted");
 }
 
-// 3) (v19) UIWindow -sendEvent: — 터치 시작 지점에서 말풍선 셀을 찾아 마지막 터치 ID 로 기록.
+// 3) (v19/v20) UIWindow -sendEvent: — 터치 시작 지점에서 말풍선 셀을 찾아 마지막 터치 ID 로 기록.
 //    (motionEnded:withEvent: 흔들기 훅과 같은 UIWindow 클래스)
+//
+// (v20) 말풍선 셀 판별 — 반드시 UITableViewCell/UICollectionViewCell 이면서 클래스명에 BubbleCell 또는
+//   ChatBubble 이 들어간 것만 셀로 인정한다. v19 는 이름만 봐서 /ChatBubble.BubbleStatusStackView/ 같은
+//   내부 UIView 에서 조기 반환 → VNCellBubbleMessage 실패(coordinator 없음) → 터치 로그가 하나도 안 찍혔다.
+static BOOL VNIsBubbleCellView(UIView *v) {
+    if (!v) return NO;
+    if (![v isKindOfClass:[UITableViewCell class]] && ![v isKindOfClass:[UICollectionViewCell class]]) return NO;
+    NSString *cn = NSStringFromClass([v class]) ?: @"";
+    return ([cn containsString:@"BubbleCell"] || [cn containsString:@"ChatBubble"]);
+}
+
 static UIView *VNFindBubbleCellFromView(UIView *view) {
     UIView *v = view;
     int guard = 0;
     while (v && guard++ < 64) {
-        NSString *cn = NSStringFromClass([v class]) ?: @"";
-        if ([cn containsString:@"ChatBubble"] || [cn containsString:@"BubbleCell"]) return v;
+        if (VNIsBubbleCellView(v)) return v;
         v = v.superview;
     }
     return nil;
+}
+
+// (v20) CoreGraphics 심볼 없이 사각형 포함 여부(CGRectContainsPoint 와 같은 의미).
+static inline BOOL VNPointInRect(CGPoint p, CGRect r) {
+    if (r.size.width <= 0.0 || r.size.height <= 0.0) return NO;
+    return (p.x >= r.origin.x && p.x < r.origin.x + r.size.width &&
+            p.y >= r.origin.y && p.y < r.origin.y + r.size.height);
+}
+
+// (v20) 팝업(UIAlertController·메뉴)이나 버튼(UIControl) 위 터치인지 — 좌표 폴백에서 팝업 뒤에 깔린
+//   말풍선을 잘못 잡아 vnLastTouched* 를 덮어쓰지 않도록 건너뛴다.
+static BOOL VNTouchIsOnPopupOrControl(UIView *view) {
+    UIView *v = view;
+    int guard = 0;
+    while (v && guard++ < 64) {
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if ([cn containsString:@"Alert"] || [cn containsString:@"ActionSheet"] ||
+            [cn containsString:@"Popover"] || [cn containsString:@"ContextMenu"] ||
+            [cn containsString:@"UIMenu"] || [cn containsString:@"Platter"]) return YES;
+        if ([v isKindOfClass:[UIControl class]]) return YES;
+        v = v.superview;
+    }
+    return NO;
+}
+
+// (v20) v 가 root(창) 안에 보이는 상태(hidden/alpha 0 아님)인지.
+static BOOL VNViewVisibleUpTo(UIView *v, UIView *root) {
+    if (!v || !root) return NO;
+    for (UIView *p = v; p; p = p.superview) {
+        if (p.hidden || p.alpha <= 0.01) return NO;
+        if (p == root) return YES;
+    }
+    return NO;
+}
+
+// (v20) 좌표 기반 폴백 — t.view 의 슈퍼뷰 체인에서 말풍선 셀을 못 찾았을 때(예: 투명 제스처 오버레이 위 터치),
+//   self(UIWindow) 서브뷰 트리를 너비 우선으로 훑어 UITableView/UICollectionView 를 찾고,
+//   pt = [t locationInView:tv] 가 tv.bounds 안이면 tv.visibleCells 중
+//   CGRectContainsPoint(cell.frame, pt) 인 BubbleCell 을 돌려준다(셀 rect 는 tv 좌표로 변환해 비교).
+static UIView *VNFindBubbleCellByPoint(UIWindow *win, UITouch *t) {
+    if (!win || !t) return nil;
+    if (VNTouchIsOnPopupOrControl(t.view)) return nil;
+    UIView *queue[1024];
+    int tail = 0;
+    queue[tail++] = win;
+    for (int head = 0; head < tail && head < 1024; head++) {
+        UIView *v = queue[head];
+        BOOL isTable = [v isKindOfClass:[UITableView class]];
+        BOOL isColl  = !isTable && [v isKindOfClass:[UICollectionView class]];
+        if (isTable || isColl) {
+            if (VNViewVisibleUpTo(v, win)) {
+                CGPoint pt = [t locationInView:v];
+                if (VNPointInRect(pt, v.bounds)) {
+                    NSArray<UIView *> *cells = isTable ? (NSArray<UIView *> *)[(UITableView *)v visibleCells]
+                                                       : (NSArray<UIView *> *)[(UICollectionView *)v visibleCells];
+                    for (UIView *cell in cells) {
+                        if (!VNIsBubbleCellView(cell)) continue;
+                        if (![cell isDescendantOfView:v]) continue;
+                        CGRect r = [cell convertRect:cell.bounds toView:v];
+                        if (VNPointInRect(pt, r)) return cell;
+                    }
+                }
+            }
+            continue;   // 테이블/컬렉션의 서브뷰(셀 내부)는 더 내려가지 않는다
+        }
+        NSArray<UIView *> *subs = v.subviews;
+        NSUInteger n = subs.count;
+        if (n > 32) n = 32;
+        for (NSUInteger i = 0; i < n && tail < 1024; i++) queue[tail++] = subs[i];
+    }
+    return nil;
+}
+
+// (v20) UIWindow 서브클래스(카카오톡이 sendEvent: 를 재정의한 창)도 훅한다.
+//   UIWindow 가 이미 훅된 뒤라 서브클래스가 sendEvent: 를 상속만 받으면 class_getInstanceMethod 의 IMP 가
+//   이미 VNWindowSendEvent 다 → 그 IMP 를 map 에 '원본'으로 저장하면 재귀하므로, 이 경우엔 서브클래스
+//   method list 에만 같은 IMP 를 얹고 map 에는 넣지 않는다(VNOrigFor 가 상위 UIWindow 항목의 진짜 원본을 찾는다).
+static NSMutableSet<NSString *> *VNWindowHookSeen(void) {
+    static NSMutableSet *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [NSMutableSet set]; });
+    return s;
+}
+
+static void VNWindowSendEvent(id self, SEL _cmd, UIEvent *event);   // 아래 정의
+
+static void VNHookWindowSendEventClass(Class c) {
+    if (!c) return;
+    SEL sel = NSSelectorFromString(@"sendEvent:");
+    if (!sel) return;
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)VNWindowSendEvent) {
+        class_addMethod(c, sel, (IMP)VNWindowSendEvent, method_getTypeEncoding(m));
+        return;
+    }
+    VNHookMethod(c, sel, (IMP)VNWindowSendEvent);
+}
+
+// (v20) 현재 떠 있는 모든 창(UIApplication.windows + connectedScenes 의 UIWindowScene.windows)을 훑어
+//   UIWindow 가 아닌 실제 클래스의 창이 있으면 그 클래스의 sendEvent: 도 함께 스위즐한다.
+static int VNScanWindowSubclasses(void) {
+    int added = 0;
+    @try {
+        Class winCls = NSClassFromString(@"UIWindow");
+        UIApplication *app = [UIApplication sharedApplication];
+        if (!winCls || !app) return 0;
+        NSMutableArray<UIWindow *> *wins = [NSMutableArray array];
+        @try {
+            NSArray *ws = app.windows;
+            if ([ws isKindOfClass:[NSArray class]]) {
+                for (id w in ws) {
+                    if ([w isKindOfClass:[UIWindow class]] && ![wins containsObject:w]) [wins addObject:w];
+                }
+            }
+            NSSet *scenes = app.connectedScenes;
+            for (id scene in scenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (id w in [(UIWindowScene *)scene windows]) {
+                    if ([w isKindOfClass:[UIWindow class]] && ![wins containsObject:w]) [wins addObject:w];
+                }
+            }
+        } @catch (NSException *e) { }
+        NSMutableSet<NSString *> *seen = VNWindowHookSeen();
+        for (UIWindow *w in wins) {
+            Class wc = object_getClass(w);
+            if (!wc || wc == winCls) continue;
+            NSString *cn = NSStringFromClass(wc) ?: @"";
+            if (cn.length == 0 || [seen containsObject:cn]) continue;
+            [seen addObject:cn];
+            VNHookWindowSendEventClass(wc);
+            added++;
+            VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", cn);
+        }
+    } @catch (NSException *e) { }
+    return added;
 }
 
 // 셀의 응답자 체인에서 UIViewController 를 찾는다(오픈채팅 판별용).
@@ -2890,11 +3062,27 @@ static BOOL VNViewOrControllerIsOpenChat(UIView *cellView) {
 static void VNWindowSendEvent(id self, SEL _cmd, UIEvent *event) {
     // 터치 시작(Began)은 원본 sendEvent 로 전달하기 전에 살핀다.
     @try {
+        // (v20) object_getClass(self) 가 UIWindow 가 아닌 서브클래스면(상속만 받은 창) 여기서도 그 클래스를 훅한다.
+        Class selfCls = object_getClass(self);
+        Class uiWinCls = NSClassFromString(@"UIWindow");
+        if (selfCls && selfCls != uiWinCls) {
+            NSString *scn = NSStringFromClass(selfCls) ?: @"";
+            NSMutableSet<NSString *> *seen = VNWindowHookSeen();
+            if (scn.length > 0 && ![seen containsObject:scn]) {
+                [seen addObject:scn];
+                VNHookWindowSendEventClass(selfCls);
+                VNLog(@"[Vanish][hook] installed window subclass sendEvent: %@", scn);
+            }
+        }
         if (event && event.type == UIEventTypeTouches) {
             NSSet<UITouch *> *touches = event.allTouches;
             for (UITouch *t in touches) {
                 if (t.phase != UITouchPhaseBegan) continue;
                 UIView *cellView = VNFindBubbleCellFromView(t.view);
+                if (!cellView && [self isKindOfClass:[UIWindow class]]) {
+                    // (v20) 투명 제스처 오버레이 등 t.view 체인에서 셀을 못 찾으면 좌표 기반 폴백
+                    cellView = VNFindBubbleCellByPoint((UIWindow *)self, t);
+                }
                 if (!cellView) continue;
                 id msg = VNCellBubbleMessage((UITableViewCell *)cellView);
                 if (!msg) continue;
@@ -3008,6 +3196,11 @@ static void VNHookDeletion(void) {
     } else {
         VNLog(@"[Vanish][hook] skip UIWindow sendEvent:");
     }
+    // 0-b) (v20) UIWindow 서브클래스가 sendEvent: 를 재정의한 경우에도 잡도록
+    //    현재 떠 있는 창(UIApplication.windows + connectedScenes 의 UIWindowScene.windows)의 실제 클래스를 훅한다.
+    //    앞으로 새로 뜨는 창은 창/씬 알림(vnMaybeScanWindows)과 첫 터치(VNWindowSendEvent)에서 훅한다.
+    int subWinHooked = VNScanWindowSubclasses();
+    VNLog(@"[Vanish][hook] UIWindow subclass sendEvent: scan — hooked %d class(es)", subWinHooked);
     // 1) (v17/v18) NSNotificationCenter 알림 훅 3종:
     //    postNotificationName:object:userInfo: + postNotificationName:object: + postNotification:
     Class nc = NSClassFromString(@"NSNotificationCenter");
@@ -3597,7 +3790,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.9";
+            cell.detailTextLabel.text = @"Vanish 2.0";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
@@ -3816,7 +4009,7 @@ static void VanishInit(void) {
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
     dispatch_async(dispatch_get_main_queue(), ^{
         VNHookMediaBadge();
-        VNHookDeletion();          // (v17/v19) 삭제 감지 훅 (notif 3종 · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
+        VNHookDeletion();          // (v17/v19/v20) 삭제 감지 훅 (notif 3종 · didDeletedMessage · UIWindow sendEvent · UIAlertAction)
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
