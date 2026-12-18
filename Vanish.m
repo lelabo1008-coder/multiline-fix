@@ -1,5 +1,5 @@
 //
-//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v11 (진단 로그판)
+//  Vanish.m  —  VanishTalk (카카오톡 전용 자체 패치)  v12 (진단 로그 유지 + 3가지 확정 수정)
 //
 //  카카오톡(iOS) 안에서만 동작하는 dylib 소스. 라인(jp.naver.line) 패치는
 //  같은 저장소의 MultiLineFix.m 이 그대로 담당하며, 이 파일은 서로 건드리지 않는다.
@@ -76,6 +76,21 @@
 //                          section<=2 · item<5 · 첫 20회만 sec-item/클래스/높이/서브뷰 1단계 기록, 셀을
 //                          바꾸지 않는 읽기 전용.
 //                        — 설정 화면 버전 표기 "Vanish 1.1-diag".
+//                  · v12: v11 실기기 진단 로그로 확정한 3가지 수정 (진단 링버퍼·[진단 로그 복사] 유지)
+//                        — ① 채팅방 미디어 [삭제됨] 배지: v11은 mv(PhotoMessageCellView)에 붙였는데
+//                          willDisplayCell 시점 mv bounds 가 0 이고 다른 서브뷰에 가려 안 보였다.
+//                          → cell.contentView 에 직접 부착 + Auto Layout(top=anchor.top+6,
+//                            trailing=anchor.trailing-8) + zPosition 999 + bringSubviewToFront.
+//                            재사용 시 기존 tag 919191 라벨 제거 후 새 anchor 로 재생성(제약 충돌 없음).
+//                            배경 빨강(반투명)·흰 글씨·bold 11pt·cornerRadius 6·clipsToBounds.
+//                        — ② 오픈채팅 광고 행 공백: VNOCIsAdClassName 을 대소문자 무시
+//                          (localizedCaseInsensitiveContainsString:)로 바꾸고 "ChatsListAdCell"
+//                          (26.11.1 오픈채팅 1-2 h=66.0 의 정체) 를 추가. "BizboardCollectionCell" 도 포함.
+//                        — ③ 일반채팅 상단 공백: 바이너리 `canDisplayBizboard` 소비 지점 패치
+//                          (0x100a67b04 csel → mov x0,xzr, work_kt2611/patch_26111_v12.json) 와 함께,
+//                          VNHideAds 클래스명 기반(대소문자 무시) 광고 셀 숨김 훅을 추가
+//                          (TalkAppBase.BizboardCollectionCell / KakaoTalk.ChatsListAdCell / ChatListADCollectionCell).
+//                        — 설정 화면 버전 표기 "Vanish 1.2".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -215,6 +230,33 @@ static BOOL VNHookNoop(NSString *className, SEL sel, BOOL returnsBool) {
     return YES;
 }
 
+static IMP VNOrigFor(id obj, SEL sel);       // 아래(1-b 절)에서 정의 — v12 클래스명 기반 숨김 훅용 전방 선언
+static void VNHookMethod(Class cls, SEL sel, IMP newIMP);
+
+// (v12) 클래스명 대소문자 무시 매칭 — 26.11.1 은 Swift 클래스명에 Bizboard/ChatsListAdCell 처럼
+//   대소문자가 섞여 있다(TalkAppBase.BizboardCollectionCell, KakaoTalk.ChatsListAdCell).
+static BOOL VNClassLike(NSString *cn, NSArray<NSString *> *needles) {
+    if (cn.length == 0) return NO;
+    for (NSString *n in needles) {
+        if (n.length && [cn localizedCaseInsensitiveContainsString:n]) return YES;
+    }
+    return NO;
+}
+
+// (v12) 클래스명 기반 광고/비즈보드 셀 숨김 훅 — didMoveToSuperview 에서 hidden/clipsToBounds.
+//   (레이아웃 높이는 건드리지 않는다: 높이는 섹션 레이아웃이 정하고, 여기서는 화면에서만 숨긴다.)
+static void VNAdCellDidMoveToSuperviewHide(id self, SEL _cmd) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    if ([self isKindOfClass:[UIView class]]) {
+        UIView *v = (UIView *)self;
+        if (v.window || v.superview) {
+            v.hidden = YES;
+            v.clipsToBounds = YES;
+        }
+    }
+}
+
 static int VNHideAds(void) {
     // (a) SDK 로더: 요청 자체를 막는다(트래킹/과금 요청 없음).
     //     ※ 항목 = @[클래스, 셀렉터, @"B"(BOOL 반환) 또는 @"v"(void)]
@@ -276,6 +318,34 @@ static int VNHideAds(void) {
         BOOL isBool = [hook[2] isEqualToString:@"B"];
         if (VNHookNoop(hook[0], NSSelectorFromString(hook[1]), isBool)) hooked++;
     }
+    // (v12) 클래스명 기반(대소문자 무시) 광고/비즈보드 셀 숨김 — TalkAppBase.BizboardCollectionCell /
+    //   KakaoTalk.ChatsListAdCell / ChatListADCollectionCell. 아래쪽 광고 로더 훅과 별개로,
+    //   이미 만들어진 셀이 화면에 붙는 순간 hidden 처리한다.
+    NSArray<NSString *> *nameNeedles = @[@"BizboardCollectionCell", @"ChatsListAdCell", @"ChatListADCollectionCell"];
+    int classHooks = 0;
+    Class cs = NSClassFromString(@"_TtC11TalkAppBase22BizboardCollectionCell");
+    for (Class c = cs; c; c = class_getSuperclass(c)) {   // 서브클래스(WithoutSoundManager 등)까지 훑는다
+        const char *nm = class_getName(c);
+        if (!nm) break;
+        NSString *sn = [NSString stringWithUTF8String:nm];
+        if (!VNClassLike(sn, nameNeedles)) continue;
+        SEL sel = NSSelectorFromString(@"didMoveToSuperview");
+        if (class_getInstanceMethod(c, sel)) {
+            VNHookMethod(c, sel, (IMP)VNAdCellDidMoveToSuperviewHide);
+            classHooks++;
+        }
+        break;
+    }
+    for (NSString *nm in @[@"_TtC9KakaoTalk15ChatsListAdCell", @"_TtC9KakaoTalk24ChatListADCollectionCell"]) {
+        Class c = NSClassFromString(nm);
+        if (!c) continue;
+        SEL sel = NSSelectorFromString(@"didMoveToSuperview");
+        if (class_getInstanceMethod(c, sel)) {
+            VNHookMethod(c, sel, (IMP)VNAdCellDidMoveToSuperviewHide);
+            classHooks++;
+        }
+    }
+    (void)classHooks;
     // (v4) 시작 경로에서는 로그를 찍지 않는다 — 요약은 메인큐로 미뤄 한 번만.
     return hooked;
 }
@@ -1617,6 +1687,16 @@ static NSString *VNFindMessageCellClassName(UIView *root) {
     return nil;
 }
 
+// (v12) 기존 tag 919191 배지 찾기 — v12 부터 배지는 항상 cell.contentView 에 직접 붙는다.
+static UILabel *VNMediaBadgeExistingLabel(UITableViewCell *cell) {
+    UIView *cv = cell.contentView;
+    if (!cv) return nil;
+    for (UIView *v in cv.subviews) {
+        if (v.tag == VN_MEDIA_BADGE_TAG) return (UILabel *)v;
+    }
+    return nil;
+}
+
 static void VNMediaBadgeUpdate(UITableViewCell *cell) {
     UIView *mv = VNFindMediaCellView((UIView *)cell);     // 1순위: 기존 MediaMessageCellView 탐색(구조 유지)
     id coord = VNIvarObject(cell, "coordinator");         // (v11) 진단용 — 같은 체인을 따로 읽는다(읽기 전용)
@@ -1629,7 +1709,7 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
               mv ? NSStringFromClass([mv class]) : @"nil",
               msg ? NSStringFromClass(object_getClass(msg)) : @"nil");
     }
-    UILabel *badge = objc_getAssociatedObject(cell, &kVNMediaBadgeKey);
+    UILabel *oldBadge = VNMediaBadgeExistingLabel(cell);
     long long chat = 0, log = 0;
     int kind = 0;
     NSString *why = nil;
@@ -1672,7 +1752,7 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
         }
     }
     if (!msg) {
-        if (badge) badge.hidden = YES;
+        if (oldBadge) oldBadge.hidden = YES;
         if (vnMediaNoViewLogs < 2) {
             vnMediaNoViewLogs++;
             VNLog(@"[Vanish][badge] media view nil — cell %@ (bubble %@)",
@@ -1681,58 +1761,64 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
         return;
     }
     if (!hit) {
-        if (badge) badge.hidden = YES;     // 셀 재사용: 다른 메시지에 잘못 뜨지 않도록 즉시 숨김
+        if (oldBadge) oldBadge.hidden = YES;     // 셀 재사용: 다른 메시지에 잘못 뜨지 않도록 즉시 숨김
         return;
     }
-    // 부착 대상: mv(MediaMessageCellView) → cell.chatContentView(UIView) → cell.contentView.
-    UIView *target = mv;
-    if (!target) {
-        id cv = VNIvarObject(cell, "chatContentView");
-        target = [cv isKindOfClass:[UIView class]] ? (UIView *)cv : cell.contentView;
+
+    UIView *container = cell.contentView;
+    if (!container) return;
+
+    // v12: 기준 뷰(anchor) — 말풍선/미디어 뷰를 우선하되 반드시 contentView 의 서브트리에 있어야 한다.
+    //   anchor.topAnchor + 6, anchor.trailingAnchor - 8 에 Auto Layout 으로 고정하므로
+    //   willDisplayCell 시점에 frame 이 0 이어도 레이아웃 패스 때 말풍선 우상단 안쪽에 뜬다.
+    UIView *anchor = nil;
+    if (mv && [mv isDescendantOfView:container]) {
+        UIView *a = VNMediaBadgeAnchor(mv);
+        if (a && [a isDescendantOfView:container]) anchor = a;
+        else anchor = mv;
     }
-    if (!target) return;
-    if (!badge) {
-        badge = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-        badge.text = @"[삭제됨]";
-        badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
-        badge.textColor = [UIColor whiteColor];
-        badge.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-        badge.textAlignment = NSTextAlignmentCenter;
-        badge.layer.cornerRadius = 4.0;
-        badge.layer.masksToBounds = YES;
-        badge.userInteractionEnabled = NO;
-        badge.tag = VN_MEDIA_BADGE_TAG;
-        badge.isAccessibilityElement = YES;
-        badge.accessibilityLabel = @"삭제된 메시지";
-        objc_setAssociatedObject(cell, &kVNMediaBadgeKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!anchor) {
+        id cv2 = VNIvarObject(cell, "chatContentView");
+        if ([cv2 isKindOfClass:[UIView class]] && [(UIView *)cv2 isDescendantOfView:container]) {
+            anchor = (UIView *)cv2;
+        }
     }
-    if (badge.superview != target) {
-        [badge removeFromSuperview];
-        [target addSubview:badge];
-    }
-    [target bringSubviewToFront:badge];
-    CGRect r;
-    if (target == mv) {
-        UIView *anchor = VNMediaBadgeAnchor(mv);   // mediaContentBubbleView 등은 target == mv 일 때만 사용
-        r = (anchor == mv) ? mv.bounds : [anchor convertRect:anchor.bounds toView:mv];
-        if (VNRectEmpty(r)) r = mv.bounds;
-    } else {
-        if (VNRectEmpty(target.bounds)) [target layoutIfNeeded];   // willDisplayCell 시점 레이아웃 보정
-        r = target.bounds;                                         // target 우상단에 부착
-    }
-    CGSize sz = [badge sizeThatFits:CGSizeMake(120.0, 24.0)];
-    CGFloat w = sz.width + 10.0;
-    CGFloat h = sz.height + 2.0;
-    CGFloat x = r.origin.x + r.size.width - w - 6.0;
-    CGFloat y = r.origin.y + 6.0;
-    if (x < 2.0) x = 2.0;
-    if (y < 2.0) y = 2.0;
-    badge.frame = CGRectMake(x, y, w, h);
+    if (!anchor) anchor = container;
+
+    // 재사용·다른 anchor 대비: 이전 배지와 그 제약을 제거한 뒤 새로 만든다(제약 충돌 방지).
+    if (oldBadge) [oldBadge removeFromSuperview];
+
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectZero];
+    badge.text = @" [삭제됨] ";
+    badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    badge.textColor = [UIColor whiteColor];
+    badge.backgroundColor = [UIColor colorWithRed:0.86 green:0.14 blue:0.14 alpha:0.92];
+    badge.textAlignment = NSTextAlignmentCenter;
+    badge.layer.cornerRadius = 6.0;
+    badge.layer.masksToBounds = YES;
+    badge.layer.zPosition = 999.0;
+    badge.userInteractionEnabled = NO;
+    badge.tag = VN_MEDIA_BADGE_TAG;
+    badge.isAccessibilityElement = YES;
+    badge.accessibilityLabel = @"삭제된 메시지";
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
     badge.hidden = NO;
-    badge.alpha = 0.85;
+    [container addSubview:badge];
+    [container bringSubviewToFront:badge];
+
+    [badge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [badge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    NSLayoutConstraint *topC = [badge.topAnchor constraintEqualToAnchor:anchor.topAnchor constant:6.0];
+    NSLayoutConstraint *trailC = [badge.trailingAnchor constraintEqualToAnchor:anchor.trailingAnchor constant:-8.0];
+    [NSLayoutConstraint activateConstraints:@[topC, trailC]];
+    // 컨테이너 밖으로 넘치지 않게(가로) — 낮은 우선순위라 말풍선 위치를 방해하지 않는다.
+    NSLayoutConstraint *leadC = [badge.leadingAnchor constraintGreaterThanOrEqualToAnchor:container.leadingAnchor constant:4.0];
+    leadC.priority = 750.0;
+    leadC.active = YES;
+
     int n = __atomic_fetch_add(&vnMediaBadgeShown, 1, __ATOMIC_RELAXED);
-    if (n < 6) VNLog(@"[Vanish][badge] media badge shown (kind %d, chat %lld, log %lld, target %@)",
-                     kind, chat, log, target == mv ? @"mv" : NSStringFromClass([target class]));
+    if (n < 6) VNLog(@"[Vanish][badge] media badge shown (kind %d, chat %lld, log %lld, target contentView/%@)",
+                     kind, chat, log, (anchor == container) ? @"contentView" : NSStringFromClass([anchor class]));
 }
 
 static void VNChatWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITableViewCell *cell,
@@ -1795,13 +1881,16 @@ static int vnDiagAdMoveLogs = 0;        // (v11) 진단 — 광고 셀 didMoveTo
 
 static BOOL VNOCIsAdClassName(NSString *cn) {
     if (cn.length == 0) return NO;
-    return [cn containsString:@"OpenChatsFeedADTableViewCell"] ||
-           [cn containsString:@"OpenChatBizBoardView"] ||
-           [cn containsString:@"AdFitBannerAdView"] ||
-           [cn containsString:@"BizBoardAdView"] ||
-           [cn containsString:@"FeedAD"] ||
-           [cn containsString:@"BizBoard"] ||
-           [cn containsString:@"AdFit"];
+    // (v12) 대소문자 무시(localizedCaseInsensitiveContainsString:) + ChatsListAdCell 추가.
+    //   26.11.1 오픈채팅 1-2 행의 KakaoTalk.ChatsListAdCell(h=66.0) 이 광고 행이다.
+    static NSArray<NSString *> *needles = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        needles = @[@"OpenChatsFeedADTableViewCell", @"OpenChatBizBoardView", @"AdFitBannerAdView",
+                    @"BizBoardAdView", @"FeedAD", @"BizBoard", @"AdFit",
+                    @"ChatsListAdCell", @"BizboardCollectionCell", @"ListAdCell"];
+    });
+    return VNClassLike(cn, needles);
 }
 
 static BOOL VNOCIsAdCell(UITableViewCell *cell) {
@@ -1909,10 +1998,10 @@ static void VNOCWillDisplayCell(id self, SEL _cmd, UITableView *tableView, UITab
         NSString *cn = NSStringFromClass([cell class]) ?: @"?";
         NSString *subs = VNDiagSubviewsSummary(cell.contentView, 1);
         NSString *joined = [NSString stringWithFormat:@"%@,%@", cn, subs];
-        int fFeed = [joined containsString:@"FeedAD"] ? 1 : 0;
-        int fSkel = [joined containsString:@"Skeleton"] ? 1 : 0;
-        int fBiz  = [joined containsString:@"BizBoard"] ? 1 : 0;
-        int fAd   = [joined containsString:@"AdFit"] ? 1 : 0;
+        int fFeed = [joined localizedCaseInsensitiveContainsString:@"FeedAD"] ? 1 : 0;
+        int fSkel = [joined localizedCaseInsensitiveContainsString:@"Skeleton"] ? 1 : 0;
+        int fBiz  = [joined localizedCaseInsensitiveContainsString:@"BizBoard"] ? 1 : 0;
+        int fAd   = [joined localizedCaseInsensitiveContainsString:@"AdFit"] ? 1 : 0;
         VNDiagAdd([NSString stringWithFormat:@"[diag][oc] #%d %ld-%ld cell=%@ h=%.1f hidden=%d ad=%d flags=FeedAD:%d,Skeleton:%d,BizBoard:%d,AdFit:%d subs=[%@]",
                    vnDiagOCCells, (long)indexPath.section, (long)indexPath.row, cn,
                    (double)cell.frame.size.height, wasHidden ? 1 : 0, isAd ? 1 : 0,
@@ -2134,14 +2223,25 @@ static void VNChatListWillDisplayCell(id self, SEL _cmd, UICollectionView *colle
     NSString *subs = cell ? VNDiagSubviewsSummary(cell.contentView, 1) : @"";
     int hid = cell ? (cell.hidden ? 1 : 0) : 0;
     NSString *joined = [NSString stringWithFormat:@"%@,%@", cn, subs];
-    int fFeed = [joined containsString:@"FeedAD"] ? 1 : 0;
-    int fSkel = [joined containsString:@"Skeleton"] ? 1 : 0;
-    int fBiz  = [joined containsString:@"BizBoard"] ? 1 : 0;
-    int fAd   = [joined containsString:@"AdFit"] ? 1 : 0;
-    int fAi   = [joined containsString:@"AISummary"] ? 1 : 0;
+    int fFeed = [joined localizedCaseInsensitiveContainsString:@"FeedAD"] ? 1 : 0;
+    int fSkel = [joined localizedCaseInsensitiveContainsString:@"Skeleton"] ? 1 : 0;
+    int fBiz  = [joined localizedCaseInsensitiveContainsString:@"BizBoard"] ? 1 : 0;
+    int fAd   = [joined localizedCaseInsensitiveContainsString:@"AdFit"] ? 1 : 0;
+    int fAi   = [joined localizedCaseInsensitiveContainsString:@"AISummary"] ? 1 : 0;
     VNDiagAdd([NSString stringWithFormat:@"[diag][chatlist] #%d %ld-%ld cell=%@ h=%.1f hidden=%d flags=FeedAD:%d,Skeleton:%d,BizBoard:%d,AdFit:%d,AISummary:%d subs=[%@]",
                vnDiagChatListLogs, (long)indexPath.section, (long)indexPath.item, cn, (double)h, hid,
                fFeed, fSkel, fBiz, fAd, fAi, subs]);
+    // (v12) 일반채팅 상단 비즈보드/광고 셀 방어: 바이너리 canDisplayBizboard 패치로 섹션 자체가
+    //   안 생기도록 했고, 혹시 남아도 셀을 화면에서 숨긴다(높이는 섹션 레이아웃이 정하므로 건드리지 않음).
+    if (cell) {
+        NSString *cls = NSStringFromClass([cell class]) ?: @"";
+        if ([cls localizedCaseInsensitiveContainsString:@"Bizboard"] ||
+            [cls localizedCaseInsensitiveContainsString:@"AdCell"] ||
+            [cls localizedCaseInsensitiveContainsString:@"ADCollectionCell"]) {
+            cell.hidden = YES;
+            cell.clipsToBounds = YES;
+        }
+    }
 }
 
 static void VNHookChatList(void) {
@@ -2293,7 +2393,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.1-diag (진단 로그판 — 런타임 링버퍼 + [진단 로그 복사])";
+            cell.detailTextLabel.text = @"Vanish 1.2";
             cell.textLabel.textColor = [UIColor labelColor];
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"적용 중인 패치";
