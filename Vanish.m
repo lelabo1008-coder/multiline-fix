@@ -226,6 +226,22 @@
 //                          C 문자열·Class 포인터 비교로. (채팅 화면 판별 조기 가드는 확실성이 없어 넣지 않음)
 //                        — VNLog 를 매크로 no-op 으로 바꿔 인자식(NSStringFromClass 등) 평가도 제거. 부팅 완료 NSLog 1줄 유지.
 //                        — 설정 화면 버전 표기 "Vanish 1.0 (Fast)".
+//                  · v21 (2026-12-22): 배지 위치 수정 + 설정 카드 젤리 팝 + 흔들기 외 열기 제스처.
+//                        — (1) hasStatus == NO(같은 분 연속 발송 등으로 시간 생략) 말풍선 [삭제됨] 배지:
+//                          VNMediaBadgeFindBubbleTarget 추가 — MessageCellView/Bubble/Balloon/TextMessageCellView 등
+//                          버블류 클래스 또는 텍스트 라벨을 품은 전체 폭 아닌(cw*0.86 이하) 24×20 초과 뷰를 찾아
+//                          보낸 말풍선 x = target.x - bw - 6 / 받은 말풍선 x = target.maxX + 6.
+//                          시간이 있는(hasStatus == YES) 말풍선 배치는 기존 그대로(시간 바로 위).
+//                        — (2) 설정 카드: UIModalPresentationPageSheet → UIModalPresentationCustom +
+//                          transitioningDelegate(VNSettingsTransitionDelegate) + VNJellyAnimator(9번 리퀴드 젤리 팝):
+//                          가운데 카드(폭 최대 350 · 모서리 24 · shadowPath 그림자) + 어두운 UIVisualEffectView 블러
+//                          페이드 인 + 바깥 탭 닫기. 0.45 → (1.12,0.88) → (0.95,1.06) → (1.03,0.98) → identity(0.62초),
+//                          완료 시 CGAffineTransformIdentity 정착(shouldRasterize 없음 — @3x 선명).
+//                        — (3) 흔들기 외 설정 열기: 상단 110pt 0.6초 길게 누르기(UIControl 제외) + 세 손가락 두 번 탭.
+//                          cancelsTouchesInView=NO·delaysTouchesBegan=NO·shouldReceiveTouch 위치 제한으로
+//                          일반 터치/말풍선 롱프레스/스크롤과 비충돌. 윈도우가 key 가 된 뒤에만 지연 설치
+//                          (constructor 동기/메인큐 추가 UI 객체 생성 없음).
+//                        — 설정 화면 버전 표기 "Vanish 1.1 (Fast)".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -2639,14 +2655,109 @@ static UIView *VNMediaBadgeFindStatusView(UIView *container) {
     return nil;
 }
 
-// (v13) targetRect 계산: ① mv(MediaMessageCellView) bounds>20 → convertRect ② 큰 UIImageView/미디어 뷰
-//   ③ 폴백: ReceivedBubbleCell (56,8,60,20) / SentBubbleCell (width-72,8,60,20)
+// (v21) 텍스트 말풍선의 실제 말풍선(버블) 뷰 찾기 — 같은 분 연속 발송 등으로 시간(BubbleStatusStackView)이
+//   생략된(hasStatus == NO) 말풍선에서 [삭제됨] 배지를 말풍선 바깥쪽에 놓기 위한 대상.
+//   · 클래스명이 BubbleView / Balloon(View) / …Bubble… / MessageCellView(TextMessageCellView 포함) 인 뷰 중
+//     bounds.width > 24 && bounds.height > 20, 컨테이너 전체 폭이 아닌(<= cw * 0.86) 보이는 뷰.
+//     BubbleStatusStackView(시간·읽음) · *BubbleCell(셀 자체) · Profile/Avatar/Thumbnail 은 제외한다.
+//   · 이름이 맞는 뷰가 없으면, 텍스트 UILabel 을 품고 전체 폭이 아닌 뷰 중 가장 바깥(면적 최대)을 버블로 본다.
+//   · UILabel / UIImageView / UIControl / 스크롤뷰 · 셀 자체는 버블 후보에서 제외.
+static BOOL VNMediaBadgeIsBubbleClass(const char *cn) {
+    if (!cn) return NO;
+    if (strstr(cn, "BubbleStatus") || strstr(cn, "ChatBubbleCell")) return NO;
+    if (strstr(cn, "BubbleCell") && !strstr(cn, "BubbleCellView")) return NO;
+    if (strstr(cn, "Profile") || strstr(cn, "Avatar") || strstr(cn, "Thumbnail")) return NO;
+    if (strstr(cn, "Bubble") || strstr(cn, "Balloon") || strstr(cn, "MessageCellView")) return YES;
+    return NO;
+}
+
+static BOOL VNMediaBadgeContainsTextLabel(UIView *root, UIView *container) {
+    if (!root) return NO;
+    UIView *queue[128];
+    int tail = 0;
+    queue[tail++] = root;
+    for (int head = 0; head < tail && head < 128; head++) {
+        UIView *v = queue[head];
+        if ([v isKindOfClass:[UILabel class]]) {
+            UILabel *l = (UILabel *)v;
+            if (l.tag != VN_MEDIA_BADGE_TAG && l.text.length > 0 && VNMediaBadgeVisibleIn(v, container)) return YES;
+        }
+        NSArray<UIView *> *subs = v.subviews;
+        NSUInteger n = subs.count;
+        if (n > 24) n = 24;
+        for (NSUInteger i = 0; i < n && tail < 128; i++) queue[tail++] = subs[i];
+    }
+    return NO;
+}
+
+// (v21) 버블 후보인지: 보이고, 24×20 초과, 컨테이너 전체 폭이 아니고(cw*0.86 이하), 셀·라벨·이미지·컨트롤이 아님.
+static BOOL VNMediaBadgeIsBubbleCandidate(UIView *v, UIView *container, CGFloat cw) {
+    if (!v || v == container) return NO;
+    if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]] ||
+        [v isKindOfClass:[UIControl class]] || [v isKindOfClass:[UIScrollView class]] ||
+        [v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) return NO;
+    if (v.tag == VN_MEDIA_BADGE_TAG) return NO;
+    CGFloat w = v.bounds.size.width, h = v.bounds.size.height;
+    if (w <= 24.0 || h <= 20.0) return NO;
+    if (w > cw * 0.86) return NO;                                // 컨테이너 전체 폭(행 전체)이 아닌 실제 말풍선 크기
+    if (h > container.bounds.size.height + 1.0) return NO;
+    if (!VNMediaBadgeVisibleIn(v, container)) return NO;
+    return YES;
+}
+
+static UIView *VNMediaBadgeFindBubbleTarget(UIView *container, CGFloat cw) {
+    if (!container || cw <= 40.0) return nil;
+    UIView *queue[384];
+    int depth[384];
+    int tail = 0;
+    queue[tail] = container; depth[tail] = 0; tail++;
+    UIView *strong = nil; CGFloat strongArea = 0.0;
+    UIView *weak = nil; CGFloat weakArea = 0.0;
+    for (int head = 0; head < tail && head < 384; head++) {
+        UIView *v = queue[head];
+        int d = depth[head];
+        if (VNMediaBadgeIsBubbleCandidate(v, container, cw)) {
+            CGFloat area = v.bounds.size.width * v.bounds.size.height;
+            const char *cn = class_getName(object_getClass(v));
+            if (VNMediaBadgeIsBubbleClass(cn)) {
+                // 이름이 버블류인 뷰 중 가장 바깥(면적 최대) 뷰 = 실제 말풍선 뷰
+                if (area > strongArea) { strongArea = area; strong = v; }
+            } else if (area > weakArea && VNMediaBadgeContainsTextLabel(v, container)) {
+                // 이름에 단서가 없을 때: 텍스트 라벨을 품은 전체 폭 아닌 뷰 중 가장 바깥
+                weakArea = area; weak = v;
+            }
+        }
+        if (d < 8) {
+            NSArray<UIView *> *subs = v.subviews;
+            NSUInteger n = subs.count;
+            if (n > 24) n = 24;
+            for (NSUInteger i = 0; i < n && tail < 384; i++) {
+                queue[tail] = subs[i];
+                depth[tail] = d + 1;
+                tail++;
+            }
+        }
+    }
+    return strong ? strong : weak;
+}
+
+// (v13/v21) targetRect 계산: ① mv(MediaMessageCellView) bounds>20 → convertRect
+//   ② (v21) 텍스트 말풍선의 실제 버블 뷰(전체 폭이 아닌 24×20 초과 뷰) → convertRect
+//   ③ 큰 UIImageView/미디어 뷰  ④ 폴백: ReceivedBubbleCell (56,8,60,20) / SentBubbleCell (width-72,8,60,20)
 static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, UIView *mv, BOOL sent) {
     CGRect target = CGRectMake(0.0, 0.0, 0.0, 0.0);
     BOOL found = NO;
     if (mv && [mv isDescendantOfView:container] && mv.bounds.size.width > 20.0 && mv.bounds.size.height > 20.0) {
         CGRect r = [mv convertRect:mv.bounds toView:container];
         if (!VNRectEmpty(r) && r.size.width >= 20.0 && r.size.height >= 20.0) { target = r; found = YES; }
+    }
+    if (!found) {
+        // (v21) 텍스트 말풍선(또는 mv 가 없는 말풍선)에서 실제 말풍선 뷰를 찾는다.
+        UIView *bubble = VNMediaBadgeFindBubbleTarget(container, container.bounds.size.width);
+        if (bubble) {
+            CGRect r = [bubble convertRect:bubble.bounds toView:container];
+            if (!VNRectEmpty(r) && r.size.width > 24.0 && r.size.height > 20.0) { target = r; found = YES; }
+        }
     }
     if (!found) {
         UIView *t = VNMediaBadgeFindTarget(container);
@@ -2675,7 +2786,6 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
     if (!container || !badge) return;
     if (badge.superview != container) [container addSubview:badge];
     BOOL sent = VNMediaBadgeIsSent(cell, container);
-    CGRect target = VNMediaBadgeTargetRect(cell, container, mv, sent);
     const CGFloat bw = 50.0, bh = 18.0;
     CGFloat cw = container.bounds.size.width;
     CGFloat ch = container.bounds.size.height;
@@ -2690,6 +2800,7 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
 
     CGFloat x = 0.0, y = 0.0;
     if (hasStatus) {
+        // 시간이 있는 말풍선: 기존 배치 유지 — 시간(BubbleStatusStackView) 바로 위 3pt.
         y = statusRect.origin.y - bh - 3.0;
         if (sent) {
             x = (statusRect.origin.x + statusRect.size.width) - bw;
@@ -2699,6 +2810,9 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
             if (x + bw > cw - 4.0) x = cw - bw - 4.0;
         }
     } else {
+        // (v21) 시간이 생략된 말풍선: 실제 말풍선(미디어는 mv, 텍스트는 버블 뷰) 바깥쪽에 배치.
+        //   보낸 말풍선 = target.x - bw - 6 / 받은 말풍선 = target.maxX + 6
+        CGRect target = VNMediaBadgeTargetRect(cell, container, mv, sent);
         if (sent) x = target.origin.x - bw - 6.0;
         else x = target.origin.x + target.size.width + 6.0;
         y = target.origin.y + target.size.height - 38.0;
@@ -3843,34 +3957,156 @@ static void VNHookChatList(void) {
 
 #pragma mark - 3) 설정 화면
 
+// (v21) 설정 카드는 가운데 플로팅 카드(폭 최대 350pt · 모서리 24pt · 그림자)로 띄운다.
+//   배경은 UIVisualEffectView(어두운 시스템 블러)가 페이드 인되고, 바깥을 탭하면 닫힌다.
+//   등장 전환은 미니앱 시안 9번 '리퀴드 젤리 팝' —
+//     scale(0.45) → (1.12, 0.88) → (0.95, 1.06) → (1.03, 0.98) → identity (0.62초)
+//   전환이 끝나면 반드시 CGAffineTransformIdentity 로 정착시켜 @3x 텍스트·라인이 흐려지지 않게 한다.
+//   (shouldRasterize 없음 · 그림자는 layoutSubviews 에서 shadowPath 고정)
 @interface VNSettingsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) UIView *cardShadowView;          // 젤리 팝 애니메이션 대상
+@property (nonatomic, strong) UIVisualEffectView *blurView;    // 배경 블러
 @end
 
-@implementation VNSettingsViewController
+@implementation VNSettingsViewController {
+    UIView *_cardView;
+    UIView *_headerView;
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Vanish";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = [UIColor clearColor];
+    self.view.opaque = NO;
 
-    self.table = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+    // 배경 블러 — 전환 시작 시 alpha 0 → 1 로 부드럽게 페이드 인
+    UIBlurEffect *blurEffect = nil;
+    if (@available(iOS 13.0, *)) {
+        blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+    } else {
+        blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+    }
+    self.blurView = [[UIVisualEffectView alloc] initWithEffect:blurEffect];
+    self.blurView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.blurView.alpha = 0.0;
+    self.blurView.userInteractionEnabled = YES;
+    [self.view addSubview:self.blurView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.blurView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.blurView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.blurView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.blurView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+    UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backdropTapped:)];
+    bgTap.cancelsTouchesInView = NO;
+    [self.blurView addGestureRecognizer:bgTap];
+
+    // 그림자 래퍼 + 카드
+    self.cardShadowView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    self.cardShadowView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cardShadowView.backgroundColor = [UIColor clearColor];
+    self.cardShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.cardShadowView.layer.shadowOpacity = 0.28;
+    self.cardShadowView.layer.shadowRadius = 26.0;
+    self.cardShadowView.layer.shadowOffset = CGSizeMake(0.0, 12.0);
+    [self.view addSubview:self.cardShadowView];
+
+    _cardView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _cardView.translatesAutoresizingMaskIntoConstraints = NO;
+    _cardView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    _cardView.layer.cornerRadius = 24.0;
+    _cardView.layer.masksToBounds = YES;
+    [self.cardShadowView addSubview:_cardView];
+
+    // 카드 헤더 (제목 · 완료)
+    _headerView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _headerView.translatesAutoresizingMaskIntoConstraints = NO;
+    _headerView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    [_cardView addSubview:_headerView];
+
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = @"Vanish";
+    titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
+    titleLabel.textColor = [UIColor labelColor];
+    [_headerView addSubview:titleLabel];
+
+    UIButton *doneButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    doneButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [doneButton setTitle:@"완료" forState:UIControlStateNormal];
+    doneButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    [doneButton addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [_headerView addSubview:doneButton];
+
+    UIView *separator = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    separator.translatesAutoresizingMaskIntoConstraints = NO;
+    separator.backgroundColor = [UIColor separatorColor];
+    [_cardView addSubview:separator];
+
+    self.table = [[UITableView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0) style:UITableViewStyleInsetGrouped];
     self.table.translatesAutoresizingMaskIntoConstraints = NO;
     self.table.dataSource = self;
     self.table.delegate = self;
     self.table.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    [self.view addSubview:self.table];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.table.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [self.table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-    ]];
+    self.table.alwaysBounceVertical = YES;
+    [_cardView addSubview:self.table];
 
-    self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                      target:self
-                                                      action:@selector(close)];
+    NSLayoutConstraint *prefWidth =
+        [NSLayoutConstraint constraintWithItem:self.cardShadowView attribute:NSLayoutAttributeWidth
+                                     relatedBy:NSLayoutRelationEqual toItem:nil
+                                     attribute:NSLayoutAttributeNotAnAttribute multiplier:1.0 constant:350.0];
+    prefWidth.priority = 999.0;
+    NSLayoutConstraint *prefHeight =
+        [NSLayoutConstraint constraintWithItem:self.cardShadowView attribute:NSLayoutAttributeHeight
+                                     relatedBy:NSLayoutRelationEqual toItem:nil
+                                     attribute:NSLayoutAttributeNotAnAttribute multiplier:1.0 constant:660.0];
+    prefHeight.priority = 750.0;
+    [NSLayoutConstraint activateConstraints:@[
+        prefWidth, prefHeight,
+        [self.cardShadowView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.cardShadowView.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [self.cardShadowView.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.cardShadowView.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [self.cardShadowView.heightAnchor constraintLessThanOrEqualToAnchor:self.view.heightAnchor constant:-100.0],
+        [self.cardShadowView.heightAnchor constraintGreaterThanOrEqualToConstant:300.0],
+
+        [_cardView.topAnchor constraintEqualToAnchor:self.cardShadowView.topAnchor],
+        [_cardView.leadingAnchor constraintEqualToAnchor:self.cardShadowView.leadingAnchor],
+        [_cardView.trailingAnchor constraintEqualToAnchor:self.cardShadowView.trailingAnchor],
+        [_cardView.bottomAnchor constraintEqualToAnchor:self.cardShadowView.bottomAnchor],
+
+        [_headerView.topAnchor constraintEqualToAnchor:_cardView.topAnchor],
+        [_headerView.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
+        [_headerView.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
+        [_headerView.heightAnchor constraintEqualToConstant:54.0],
+
+        [titleLabel.leadingAnchor constraintEqualToAnchor:_headerView.leadingAnchor constant:20.0],
+        [titleLabel.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+        [doneButton.trailingAnchor constraintEqualToAnchor:_headerView.trailingAnchor constant:-16.0],
+        [doneButton.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+
+        [separator.topAnchor constraintEqualToAnchor:_headerView.bottomAnchor],
+        [separator.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
+        [separator.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
+        [separator.heightAnchor constraintEqualToConstant:0.5],
+
+        [self.table.topAnchor constraintEqualToAnchor:separator.bottomAnchor],
+        [self.table.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
+        [self.table.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
+        [self.table.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor],
+    ]];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // 그림자 패스를 고정해 오프스크린 래스터화(흐림 원인) 없이 선명하게 그린다.
+    CGFloat radius = 24.0;
+    self.cardShadowView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.cardShadowView.bounds cornerRadius:radius].CGPath;
+}
+
+- (void)backdropTapped:(UITapGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateEnded) [self close];
 }
 
 - (void)close {
@@ -3891,14 +4127,16 @@ static void VNHookChatList(void) {
     if (section == 0) {
         return @"광고 숨김과 삭제 메시지 표시 설정은 앱을 완전히 종료했다가 다시 켜야 적용됩니다.";
     }
-    if (section == 1) return @"카카오톡 화면 아무 곳에서나 기기를 흔들면 이 메뉴가 열립니다.";
+    if (section == 1) {
+        return @"카카오톡 화면 아무 곳에서나 기기를 흔들면 이 메뉴가 열립니다. 상단 길게 누르기·세 손가락 두 번 탭은 흔들기 설정을 꺼도 사용할 수 있습니다.";
+    }
     return nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 3;
-        case 1: return 2;
+        case 1: return 3;    // (v21) 흔들기 · 진동 · 상단 길게 누르기/세 손가락 안내
         default: return 2;   // 버전 · 적용 중인 패치
     }
 }
@@ -3952,18 +4190,21 @@ static void VNHookChatList(void) {
             sw.on = VNBool(kKeyShakeMenu, YES);
             [sw addTarget:self action:@selector(shakeChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
-        } else {
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"진동 피드백";
             cell.detailTextLabel.text = @"흔들었을 때 짧게 진동";
             UISwitch *sw = [[UISwitch alloc] init];
             sw.on = VNBool(kKeyHaptics, YES);
             [sw addTarget:self action:@selector(hapticsChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
+        } else {
+            cell.textLabel.text = @"상단 길게 누르기 · 세 손가락 두 번 탭";
+            cell.detailTextLabel.text = @"화면 상단(110pt)을 0.6초 길게 누르거나 세 손가락을 두 번 탭하면 열립니다";
         }
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.0 (Fast)";
+            cell.detailTextLabel.text = @"Vanish 1.1 (Fast)";
             cell.textLabel.textColor = [UIColor labelColor];
         } else {
             cell.textLabel.text = @"적용 중인 패치";
@@ -4006,9 +4247,152 @@ static void VNHookChatList(void) {
 
 @end
 
-#pragma mark - 4) 흔들기 감지
+#pragma mark - 3-b) 설정 카드 '리퀴드 젤리 팝' 전환
 
-static BOOL VNIsPresenting(void) {
+static char kVNSettingsTransitionKey;
+
+// (v21) CoreGraphics 미연결 빌드 — CGAffineTransformIdentity/MakeScale 외부 심볼 대신 구조체를 직접 만든다.
+static inline CGAffineTransform VNScaleTransform(CGFloat sx, CGFloat sy) {
+    CGAffineTransform t;
+    t.a = sx; t.b = 0.0; t.c = 0.0; t.d = sy; t.tx = 0.0; t.ty = 0.0;
+    return t;
+}
+static inline CGAffineTransform VNIdentityTransform(void) {
+    return VNScaleTransform(1.0, 1.0);
+}
+
+@interface VNJellyAnimator : NSObject <UIViewControllerAnimatedTransitioning>
+@property (nonatomic, assign) BOOL presenting;
+@end
+
+@implementation VNJellyAnimator
+
+- (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)transitionContext {
+    return self.presenting ? 0.62 : 0.22;
+}
+
+- (void)animateTransition:(id<UIViewControllerContextTransitioning>)transitionContext {
+    UIView *container = transitionContext.containerView;
+    if (!container) { [transitionContext completeTransition:YES]; return; }
+
+    if (self.presenting) {
+        UIViewController *toVC = [transitionContext viewControllerForKey:UITransitionContextToViewControllerKey];
+        if (![toVC isKindOfClass:[VNSettingsViewController class]]) { [transitionContext completeTransition:YES]; return; }
+        VNSettingsViewController *settings = (VNSettingsViewController *)toVC;
+        UIView *toView = settings.view;
+        [container addSubview:toView];
+        toView.frame = container.bounds;
+        toView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [toView layoutIfNeeded];
+
+        UIView *card = settings.cardShadowView;
+        UIView *blur = settings.blurView;
+        blur.alpha = 0.0;
+        card.alpha = 0.0;
+        card.transform = VNScaleTransform(0.45, 0.45);
+
+        // 배경 블러는 부드럽게 페이드 인
+        [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            blur.alpha = 1.0;
+        } completion:nil];
+
+        // 9번 리퀴드 젤리 팝: 0.45(0%) → (1.12, 0.88)(35%) → (0.95, 1.06)(60%) → (1.03, 0.98)(80%) → identity(100%)
+        [UIView animateKeyframesWithDuration:0.62 delay:0.0
+                                      options:UIViewKeyframeAnimationOptionCalculationModeLinear
+                                   animations:^{
+            [UIView addKeyframeWithRelativeStartTime:0.00 relativeDuration:0.35 animations:^{
+                card.alpha = 1.0;
+                card.transform = VNScaleTransform(1.12, 0.88);
+            }];
+            [UIView addKeyframeWithRelativeStartTime:0.35 relativeDuration:0.25 animations:^{
+                card.transform = VNScaleTransform(0.95, 1.06);
+            }];
+            [UIView addKeyframeWithRelativeStartTime:0.60 relativeDuration:0.20 animations:^{
+                card.transform = VNScaleTransform(1.03, 0.98);
+            }];
+            [UIView addKeyframeWithRelativeStartTime:0.80 relativeDuration:0.20 animations:^{
+                card.transform = VNIdentityTransform();
+            }];
+        } completion:^(BOOL finished) {
+            // 최종 상태는 반드시 identity — 레티나(@3x)에서 글자·선이 흐려지지 않는다.
+            card.transform = VNIdentityTransform();
+            card.alpha = 1.0;
+            blur.alpha = 1.0;
+            [card setNeedsLayout];
+            [card layoutIfNeeded];
+            [transitionContext completeTransition:YES];
+        }];
+    } else {
+        UIViewController *fromVC = [transitionContext viewControllerForKey:UITransitionContextFromViewControllerKey];
+        UIView *fromView = fromVC.view;
+        UIView *card = nil;
+        UIView *blur = nil;
+        if ([fromVC isKindOfClass:[VNSettingsViewController class]]) {
+            card = ((VNSettingsViewController *)fromVC).cardShadowView;
+            blur = ((VNSettingsViewController *)fromVC).blurView;
+        }
+        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            card.transform = VNScaleTransform(0.90, 0.90);
+            card.alpha = 0.0;
+            blur.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            card.transform = VNIdentityTransform();
+            card.alpha = 1.0;
+            blur.alpha = 1.0;
+            [fromView removeFromSuperview];
+            [transitionContext completeTransition:YES];
+        }];
+    }
+}
+
+@end
+
+// (v21) 커스텀 모달의 프레젠테이션 컨트롤러 — 아래에 깔린 카카오톡 화면(블러 배경)을 그대로 두고,
+//   설정 카드의 뷰를 컨테이너 전체 크기로 둔다.
+@interface VNSettingsPresentationController : UIPresentationController
+@end
+
+@implementation VNSettingsPresentationController
+
+- (BOOL)shouldRemovePresentersView { return NO; }
+
+- (CGRect)frameOfPresentedViewInContainerView {
+    return self.containerView ? self.containerView.bounds : CGRectMake(0.0, 0.0, 0.0, 0.0);
+}
+
+@end
+
+@interface VNSettingsTransitionDelegate : NSObject <UIViewControllerTransitioningDelegate>
+@end
+
+@implementation VNSettingsTransitionDelegate
+
+- (UIPresentationController *)presentationControllerForPresentedViewController:(UIViewController *)presented
+                                                      presentingViewController:(UIViewController *)presenting
+                                                          sourceViewController:(UIViewController *)source {
+    return [[VNSettingsPresentationController alloc] initWithPresentedViewController:presented
+                                                            presentingViewController:presenting];
+}
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForPresentedController:(UIViewController *)presented
+                                                                   presentingController:(UIViewController *)presenting
+                                                                       sourceController:(UIViewController *)source {
+    VNJellyAnimator *a = [[VNJellyAnimator alloc] init];
+    a.presenting = YES;
+    return a;
+}
+
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForDismissedController:(UIViewController *)dismissed {
+    VNJellyAnimator *a = [[VNJellyAnimator alloc] init];
+    a.presenting = NO;
+    return a;
+}
+
+@end
+
+#pragma mark - 4) 흔들기 감지 · 설정 열기
+
+static UIWindow *VNKeyWindowNow(void) {
     UIWindow *win = nil;
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -4020,6 +4404,11 @@ static BOOL VNIsPresenting(void) {
         }
     }
     if (!win) win = [UIApplication sharedApplication].keyWindow;
+    return win;
+}
+
+static BOOL VNIsPresenting(void) {
+    UIWindow *win = VNKeyWindowNow();
     UIViewController *vc = win.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return [vc isKindOfClass:[VNSettingsViewController class]] ||
@@ -4028,17 +4417,7 @@ static BOOL VNIsPresenting(void) {
 }
 
 static UIViewController *VNTopViewController(void) {
-    UIWindow *win = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) { win = w; break; }
-            }
-            if (win) break;
-        }
-    }
-    if (!win) win = [UIApplication sharedApplication].keyWindow;
+    UIWindow *win = VNKeyWindowNow();
     UIViewController *vc = win.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
@@ -4055,17 +4434,13 @@ static void VNPresentSettings(void) {
         [g impactOccurred];
     }
 
+    // (v21) 설정 카드: UIModalPresentationCustom + 젤리 팝 전환 (전환 delegate 는 associated object 로 유지)
     VNSettingsViewController *settings = [[VNSettingsViewController alloc] initWithNibName:nil bundle:nil];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        UISheetPresentationController *sheet = nav.sheetPresentationController;
-        sheet.detents = @[[UISheetPresentationControllerDetent mediumDetent],
-                          [UISheetPresentationControllerDetent largeDetent]];
-        sheet.prefersGrabberVisible = YES;
-        sheet.preferredCornerRadius = 22.0;
-    }
-    [top presentViewController:nav animated:YES completion:nil];
+    settings.modalPresentationStyle = UIModalPresentationCustom;
+    VNSettingsTransitionDelegate *td = [[VNSettingsTransitionDelegate alloc] init];
+    objc_setAssociatedObject(settings, &kVNSettingsTransitionKey, td, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    settings.transitioningDelegate = td;
+    [top presentViewController:settings animated:YES completion:nil];
 }
 
 static NSTimeInterval gLastShake = 0;
@@ -4124,6 +4499,147 @@ static void VNInstallShakeHooks(void) {
           gOrigWindowMotion != NULL, gOrigAppMotion != NULL);
 }
 
+#pragma mark - 4-b) 흔들기 없이 설정 여는 제스처 (상단 110pt 길게 누르기 · 세 손가락 두 번 탭)
+
+// (v21) 흔들기 설정과 무관하게 설정카드를 여는 보조 제스처.
+//   · 화면 상단 110pt 이내(내비게이션 바·상태 바 영역)를 0.6초 길게 누르기 (1손가락)
+//   · 세 손가락으로 두 번 탭 (보조)
+//   · cancelsTouchesInView = NO · delaysTouchesBegan = NO — 일반 탭·스크롤·말풍선 롱프레스를 가로채지 않는다.
+//   · 상단 길게 누르기는 UIControl(내비게이션 바 버튼) 위 터치를 받지 않고, 110pt 아래 터치는 아예 받지 않는다
+//     (shouldReceiveTouch 에서 걸러 말풍선 롱프레스·스크롤·터치와 충돌 자체가 없다).
+//   · 생성 시점: constructor 가 아니라 윈도우가 준비된 뒤(UIWindowDidBecomeKey 알림/키 창 확인)에만 지연 생성한다.
+static const CGFloat VNSettingsTopGestureHeight = 110.0;
+
+@interface VNSettingsGestureManager : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UIWindow *attachedWindow;
+@property (nonatomic, strong) UILongPressGestureRecognizer *topLongPress;
+@property (nonatomic, strong) UITapGestureRecognizer *threeFingerDoubleTap;
++ (instancetype)sharedManager;
+- (void)attachToWindow:(UIWindow *)window;
+@end
+
+@implementation VNSettingsGestureManager
+
++ (instancetype)sharedManager {
+    static VNSettingsGestureManager *m = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ m = [[VNSettingsGestureManager alloc] init]; });
+    return m;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        UILongPressGestureRecognizer *lp =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleTopLongPress:)];
+        lp.minimumPressDuration = 0.6;
+        lp.allowableMovement = 12.0;
+        lp.numberOfTouchesRequired = 1;
+        lp.cancelsTouchesInView = NO;
+        lp.delaysTouchesBegan = NO;
+        lp.delaysTouchesEnded = NO;
+        lp.delegate = self;
+        _topLongPress = lp;
+
+        UITapGestureRecognizer *tt =
+            [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFingerDoubleTap:)];
+        tt.numberOfTouchesRequired = 3;
+        tt.numberOfTapsRequired = 2;
+        tt.cancelsTouchesInView = NO;
+        tt.delaysTouchesBegan = NO;
+        tt.delaysTouchesEnded = NO;
+        tt.delegate = self;
+        _threeFingerDoubleTap = tt;
+    }
+    return self;
+}
+
+- (void)attachToWindow:(UIWindow *)window {
+    if (![NSThread isMainThread] || !window || ![window isKindOfClass:[UIWindow class]]) return;
+    if (self.attachedWindow == window && self.topLongPress.view == window) return;
+    UIWindow *old = self.attachedWindow;
+    if (old) {
+        if (self.topLongPress.view == old) [old removeGestureRecognizer:self.topLongPress];
+        if (self.threeFingerDoubleTap.view == old) [old removeGestureRecognizer:self.threeFingerDoubleTap];
+    }
+    self.attachedWindow = window;
+    if (self.topLongPress.view != window) [window addGestureRecognizer:self.topLongPress];
+    if (self.threeFingerDoubleTap.view != window) [window addGestureRecognizer:self.threeFingerDoubleTap];
+    VNLog(@"[Vanish] settings open gestures attached (%@)",
+          NSStringFromClass([window class]));
+}
+
+- (void)handleTopLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *w = self.attachedWindow ?: g.view.window;
+    if (!w) return;
+    CGPoint p = [g locationInView:w];
+    if (p.y < 0.0 || p.y > VNSettingsTopGestureHeight) return;
+    VNPresentSettings();
+}
+
+- (void)handleThreeFingerDoubleTap:(UITapGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateEnded) VNPresentSettings();
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if (!touch) return NO;
+    if (g == self.topLongPress) {
+        UIWindow *w = self.attachedWindow ?: touch.window;
+        if (!w) return NO;
+        CGPoint p = [touch locationInView:w];
+        if (p.y < 0.0 || p.y > VNSettingsTopGestureHeight) return NO;   // 상단 110pt 이내만
+        UIView *v = touch.view;
+        int guard = 0;
+        while (v && v != w && guard++ < 8) {
+            if ([v isKindOfClass:[UIControl class]]) return NO;       // 내비게이션 바 버튼은 그대로 동작
+            v = v.superview;
+        }
+        return YES;
+    }
+    if (VNTouchIsOnPopupOrControl(touch.view)) return NO;               // 팝업·알림·버튼 위 세 손가락 탭은 무시
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;   // 스크롤·탭·말풍선 롱프레스와 동시에 인식해도 서로 취소하지 않는다
+}
+
+@end
+
+// (v21) 윈도우가 준비된 뒤에만 제스처 관리자를 만들고 키 창에 붙인다 — constructor 비용 0.
+//   메인큐 블록에서는 알림 옵저버 1개만 등록하고, 실제 제스처 인식기 생성·부착은
+//   0.4초 뒤(또는 새 창이 key 가 된 뒤)로 미뤄 앱 시작 첫 프레임 경로를 건드리지 않는다.
+static id gSettingsGestureObserver = nil;
+static BOOL gSettingsGestureAttachScheduled = NO;
+
+static void VNScheduleSettingsGesturesAttach(void) {
+    if (![NSThread isMainThread]) return;
+    if (gSettingsGestureAttachScheduled) return;
+    gSettingsGestureAttachScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        gSettingsGestureAttachScheduled = NO;
+        UIWindow *w = VNKeyWindowNow();
+        if (w) [[VNSettingsGestureManager sharedManager] attachToWindow:w];
+    });
+}
+
+static void VNInstallSettingsOpenGestures(void) {
+    if (![NSThread isMainThread]) return;
+    if (!gSettingsGestureObserver) {
+        gSettingsGestureObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIWindowDidBecomeKeyNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        VNScheduleSettingsGesturesAttach();
+                    }];
+    }
+    VNScheduleSettingsGesturesAttach();
+}
+
 #pragma mark - 진입점
 
 __attribute__((constructor))
@@ -4170,6 +4686,8 @@ static void VanishInit(void) {
         VNHookOpenChatsTable();
         VNHookChatList();
         VNInstallShakeHooks();
+        // (v21) 흔들기 외 설정 열기 제스처 — 윈도우가 준비된 뒤에만 지연 설치(constructor 추가 비용 0).
+        VNInstallSettingsOpenGestures();
         NSLog(@"[Vanish] Fast ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
               vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip",
