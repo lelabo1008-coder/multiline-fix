@@ -242,6 +242,18 @@
 //                          일반 터치/말풍선 롱프레스/스크롤과 비충돌. 윈도우가 key 가 된 뒤에만 지연 설치
 //                          (constructor 동기/메인큐 추가 UI 객체 생성 없음).
 //                        — 설정 화면 버전 표기 "Vanish 1.1 (Fast)".
+//                  · v22 / 1.2 (2026-12-22): 연속 말풍선(hasStatus == NO) [삭제됨] 배지 위치 재수정.
+//                        — (1) 26.11.1 실측 ChatBubble 클래스 구조 기반 4단계 타깃: ① BubbleContainerView.bubbleView
+//                          (없으면 자기 자신) ② AutolayoutBubbleBackgroundView > BubbleBackgroundView >
+//                          FeedBubbleBackgroundView(hidden==NO && alpha>0.01 && w>20 && h>16 && w<=cw*0.90)
+//                          ③ ChatTextView/TextMessageView 의 textLabel(또는 내부 비-배지 UILabel 합집합) + 좌우 12pt
+//                          ④ 컨테이너 안 비-배지·비-시간·비-프로필 콘텐츠(UILabel/UIImageView/ChatTextView) bounding box.
+//                          cw - 72.0 고정 폴백 제거. BFS 1024 · depth 16 · 자식 64 완화(부모 폭 0이어도 자식 탐색).
+//                        — (2) hasStatus==NO 세로: y = target.maxY - bh - 2 (말풍선 하단 정렬).
+//                        — (3) willDisplayCell 즉시 + 메인큐 다음 틱 + 0.05초 뒤 3회 배치(kVNMediaBadgeKey == expectLog 검사).
+//                        — (4) 9번 리퀴드 젤리 팝 · 상단 110pt 0.6초 길게 누르기 · 세 손가락 두 번 탭 · hasStatus==YES ·
+//                          미디어 말풍선 배치 · VanishInit 경량 초기화는 그대로 유지.
+//                        — 설정 화면 버전 표기 "Vanish 1.2 (Fast)".
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -2655,96 +2667,237 @@ static UIView *VNMediaBadgeFindStatusView(UIView *container) {
     return nil;
 }
 
-// (v21) 텍스트 말풍선의 실제 말풍선(버블) 뷰 찾기 — 같은 분 연속 발송 등으로 시간(BubbleStatusStackView)이
-//   생략된(hasStatus == NO) 말풍선에서 [삭제됨] 배지를 말풍선 바깥쪽에 놓기 위한 대상.
-//   · 클래스명이 BubbleView / Balloon(View) / …Bubble… / MessageCellView(TextMessageCellView 포함) 인 뷰 중
-//     bounds.width > 24 && bounds.height > 20, 컨테이너 전체 폭이 아닌(<= cw * 0.86) 보이는 뷰.
-//     BubbleStatusStackView(시간·읽음) · *BubbleCell(셀 자체) · Profile/Avatar/Thumbnail 은 제외한다.
-//   · 이름이 맞는 뷰가 없으면, 텍스트 UILabel 을 품고 전체 폭이 아닌 뷰 중 가장 바깥(면적 최대)을 버블로 본다.
-//   · UILabel / UIImageView / UIControl / 스크롤뷰 · 셀 자체는 버블 후보에서 제외.
-static BOOL VNMediaBadgeIsBubbleClass(const char *cn) {
-    if (!cn) return NO;
-    if (strstr(cn, "BubbleStatus") || strstr(cn, "ChatBubbleCell")) return NO;
-    if (strstr(cn, "BubbleCell") && !strstr(cn, "BubbleCellView")) return NO;
-    if (strstr(cn, "Profile") || strstr(cn, "Avatar") || strstr(cn, "Thumbnail")) return NO;
-    if (strstr(cn, "Bubble") || strstr(cn, "Balloon") || strstr(cn, "MessageCellView")) return YES;
-    return NO;
+// (v22 / 1.2) 텍스트 말풍선(시간 생략, hasStatus == NO)의 실제 말풍선 영역 찾기 — 26.11.1 바이너리 실측 클래스 구조.
+//   실측(26.11.1):
+//     _TtC10ChatBubble19BubbleContainerView : UIView            — ivar bubbleView@8, contentView@16
+//     _TtC10ChatBubble30AutolayoutBubbleBackgroundView : _TtC10ChatBubble20BubbleBackgroundView : UIView
+//     _TtC10ChatBubble24FeedBubbleBackgroundView : UIImageView
+//     _TtC10ChatBubble12ChatTextView : UIView                    — ivar $__lazy_storage_$_textLabel@64
+//     _TtC9KakaoTalk15TextMessageView : UIView                   — ivar textLabel@24
+//   우선순위:
+//     ① BubbleContainerView 의 bubbleView ivar 프레임(없으면 자기 자신)
+//     ② AutolayoutBubbleBackgroundView > BubbleBackgroundView > FeedBubbleBackgroundView
+//        (hidden == NO && alpha > 0.01 && w > 20 && h > 16 && w <= cw * 0.90)
+//     ③ ChatTextView / TextMessageView 의 textLabel(또는 내부 보이는 비-배지 UILabel 합집합) + 좌우 12pt 패딩
+//     ④ 컨테이너 안 보이는 비-배지·비-시간·비-프로필 콘텐츠(UILabel/UIImageView/ChatTextView) 합집합 bounding box
+//   탐색 제한 완화: BFS queue 1024 · depth 16 · 자식 상한 64. 중간 부모 폭이 0이어도 자식 탐색은 계속한다.
+//   고정 cw - 72.0 폴백은 제거했다(말풍선 앞글자를 덮던 위치).
+static BOOL VNMediaBadgeClassNamed(UIView *v, const char *name) {
+    if (!v || !name) return NO;
+    Class c = object_getClass(v);
+    const char *cn = c ? class_getName(c) : NULL;
+    return cn && strcmp(cn, name) == 0;
 }
 
-static BOOL VNMediaBadgeContainsTextLabel(UIView *root, UIView *container) {
-    if (!root) return NO;
-    UIView *queue[128];
-    int tail = 0;
-    queue[tail++] = root;
-    for (int head = 0; head < tail && head < 128; head++) {
-        UIView *v = queue[head];
-        if ([v isKindOfClass:[UILabel class]]) {
-            UILabel *l = (UILabel *)v;
-            if (l.tag != VN_MEDIA_BADGE_TAG && l.text.length > 0 && VNMediaBadgeVisibleIn(v, container)) return YES;
-        }
-        NSArray<UIView *> *subs = v.subviews;
-        NSUInteger n = subs.count;
-        if (n > 24) n = 24;
-        for (NSUInteger i = 0; i < n && tail < 128; i++) queue[tail++] = subs[i];
+// 상태(시간·읽음) 스택 · 프로필/아바타/썸네일 내부 · 배지 자신은 콘텐츠 후보에서 제외한다.
+static BOOL VNMediaBadgeAncestorExcluded(UIView *v, UIView *container) {
+    for (UIView *p = v; p && p != container; p = p.superview) {
+        if (p.tag == VN_MEDIA_BADGE_TAG) return YES;
+        Class c = object_getClass(p);
+        const char *cn = c ? class_getName(c) : NULL;
+        if (!cn) continue;
+        if (strstr(cn, "BubbleStatus")) return YES;
+        if (strstr(cn, "Profile") || strstr(cn, "Avatar") || strstr(cn, "Thumbnail")) return YES;
     }
     return NO;
 }
 
-// (v21) 버블 후보인지: 보이고, 24×20 초과, 컨테이너 전체 폭이 아니고(cw*0.86 이하), 셀·라벨·이미지·컨트롤이 아님.
-static BOOL VNMediaBadgeIsBubbleCandidate(UIView *v, UIView *container, CGFloat cw) {
-    if (!v || v == container) return NO;
-    if ([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]] ||
-        [v isKindOfClass:[UIControl class]] || [v isKindOfClass:[UIScrollView class]] ||
-        [v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) return NO;
-    if (v.tag == VN_MEDIA_BADGE_TAG) return NO;
-    CGFloat w = v.bounds.size.width, h = v.bounds.size.height;
-    if (w <= 24.0 || h <= 20.0) return NO;
-    if (w > cw * 0.86) return NO;                                // 컨테이너 전체 폭(행 전체)이 아닌 실제 말풍선 크기
-    if (h > container.bounds.size.height + 1.0) return NO;
-    if (!VNMediaBadgeVisibleIn(v, container)) return NO;
+static BOOL VNMediaBadgeRectPlausible(CGRect r, UIView *container, CGFloat cw) {
+    if (VNRectEmpty(r)) return NO;
+    if (r.size.width <= 20.0 || r.size.height <= 16.0) return NO;
+    if (r.size.width > cw * 0.90) return NO;                      // 행 전체 폭이 아닌 실제 말풍선 크기
+    if (r.size.height > container.bounds.size.height + 1.0) return NO;
     return YES;
 }
 
-static UIView *VNMediaBadgeFindBubbleTarget(UIView *container, CGFloat cw) {
-    if (!container || cw <= 40.0) return nil;
-    UIView *queue[384];
-    int depth[384];
+static CGRect VNMediaBadgeRectUnion(CGRect a, CGRect b) {
+    CGFloat x0 = a.origin.x < b.origin.x ? a.origin.x : b.origin.x;
+    CGFloat y0 = a.origin.y < b.origin.y ? a.origin.y : b.origin.y;
+    CGFloat ax1 = a.origin.x + a.size.width, bx1 = b.origin.x + b.size.width;
+    CGFloat ay1 = a.origin.y + a.size.height, by1 = b.origin.y + b.size.height;
+    CGFloat x1 = ax1 > bx1 ? ax1 : bx1;
+    CGFloat y1 = ay1 > by1 ? ay1 : by1;
+    return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+}
+
+// 우선순위 ③ 보조: root 안의 보이는 비-배지 UILabel 들의 합집합(container 좌표).
+static BOOL VNMediaBadgeUnionLabelsIn(UIView *root, UIView *container, CGRect *outRect) {
+    if (!root || !container || !outRect) return NO;
+    UIView *queue[256];
+    int depth[256];
     int tail = 0;
-    queue[tail] = container; depth[tail] = 0; tail++;
-    UIView *strong = nil; CGFloat strongArea = 0.0;
-    UIView *weak = nil; CGFloat weakArea = 0.0;
-    for (int head = 0; head < tail && head < 384; head++) {
+    queue[tail] = root; depth[tail] = 0; tail++;
+    BOOL any = NO;
+    CGRect u = CGRectMake(0.0, 0.0, 0.0, 0.0);
+    for (int head = 0; head < tail && head < 256; head++) {
         UIView *v = queue[head];
         int d = depth[head];
-        if (VNMediaBadgeIsBubbleCandidate(v, container, cw)) {
-            CGFloat area = v.bounds.size.width * v.bounds.size.height;
-            const char *cn = class_getName(object_getClass(v));
-            if (VNMediaBadgeIsBubbleClass(cn)) {
-                // 이름이 버블류인 뷰 중 가장 바깥(면적 최대) 뷰 = 실제 말풍선 뷰
-                if (area > strongArea) { strongArea = area; strong = v; }
-            } else if (area > weakArea && VNMediaBadgeContainsTextLabel(v, container)) {
-                // 이름에 단서가 없을 때: 텍스트 라벨을 품은 전체 폭 아닌 뷰 중 가장 바깥
-                weakArea = area; weak = v;
+        if (v != root && [v isKindOfClass:[UILabel class]]) {
+            UILabel *l = (UILabel *)v;
+            if (l.tag != VN_MEDIA_BADGE_TAG && l.text.length > 0 && !l.hidden && l.alpha > 0.01 &&
+                VNMediaBadgeVisibleIn(l, container)) {
+                CGRect r = [l convertRect:l.bounds toView:container];
+                if (!VNRectEmpty(r) && r.size.width > 0.5 && r.size.height > 0.5) {
+                    if (!any) { u = r; any = YES; }
+                    else u = VNMediaBadgeRectUnion(u, r);
+                }
             }
         }
-        if (d < 8) {
+        if (d < 12) {
             NSArray<UIView *> *subs = v.subviews;
             NSUInteger n = subs.count;
-            if (n > 24) n = 24;
-            for (NSUInteger i = 0; i < n && tail < 384; i++) {
+            if (n > 64) n = 64;
+            for (NSUInteger i = 0; i < n && tail < 256; i++) {
                 queue[tail] = subs[i];
                 depth[tail] = d + 1;
                 tail++;
             }
         }
     }
-    return strong ? strong : weak;
+    if (any) *outRect = u;
+    return any;
 }
 
-// (v13/v21) targetRect 계산: ① mv(MediaMessageCellView) bounds>20 → convertRect
-//   ② (v21) 텍스트 말풍선의 실제 버블 뷰(전체 폭이 아닌 24×20 초과 뷰) → convertRect
-//   ③ 큰 UIImageView/미디어 뷰  ④ 폴백: ReceivedBubbleCell (56,8,60,20) / SentBubbleCell (width-72,8,60,20)
+static BOOL VNMediaBadgeFindBubbleRect(UIView *container, CGFloat cw, CGRect *outRect) {
+    if (!container || cw <= 40.0 || !outRect) return NO;
+    UIView *queue[1024];
+    int depth[1024];
+    int tail = 0;
+    queue[tail] = container; depth[tail] = 0; tail++;
+
+    UIView *bubbleContainer = nil;
+    UIView *bgBest = nil;
+    int bgBestRank = 0;
+    CGFloat bgBestArea = 0.0;
+    UIView *chatTextView = nil;
+    UIView *textMessageView = nil;
+    BOOL contentAny = NO;
+    CGRect contentUnion = CGRectMake(0.0, 0.0, 0.0, 0.0);
+
+    for (int head = 0; head < tail && head < 1024; head++) {
+        UIView *v = queue[head];
+        int d = depth[head];
+        if (v != container) {
+            Class vc = object_getClass(v);
+            const char *cn = vc ? class_getName(vc) : NULL;
+            if (cn) {
+                // ① BubbleContainerView (보이는 첫 번째)
+                if (!bubbleContainer && strcmp(cn, "_TtC10ChatBubble19BubbleContainerView") == 0 &&
+                    VNMediaBadgeVisibleIn(v, container)) {
+                    bubbleContainer = v;
+                }
+                // ② 말풍선 배경 뷰 — Autolayout(3) > BubbleBackground(2) > FeedBubble(1)
+                int rank = 0;
+                if (strcmp(cn, "_TtC10ChatBubble30AutolayoutBubbleBackgroundView") == 0) rank = 3;
+                else if (strcmp(cn, "_TtC10ChatBubble20BubbleBackgroundView") == 0) rank = 2;
+                else if (strcmp(cn, "_TtC10ChatBubble24FeedBubbleBackgroundView") == 0) rank = 1;
+                if (rank > 0 && !v.hidden && v.alpha > 0.01 && VNMediaBadgeVisibleIn(v, container)) {
+                    CGRect r = [v convertRect:v.bounds toView:container];
+                    if (!VNRectEmpty(r) && r.size.width > 20.0 && r.size.height > 16.0 &&
+                        r.size.width <= cw * 0.90 && r.size.height <= container.bounds.size.height + 1.0) {
+                        CGFloat area = r.size.width * r.size.height;
+                        if (rank > bgBestRank || (rank == bgBestRank && area > bgBestArea)) {
+                            bgBest = v; bgBestRank = rank; bgBestArea = area;
+                        }
+                    }
+                }
+                // ③ ChatTextView / TextMessageView
+                if (!chatTextView && strcmp(cn, "_TtC10ChatBubble12ChatTextView") == 0 &&
+                    VNMediaBadgeVisibleIn(v, container)) {
+                    chatTextView = v;
+                }
+                if (!textMessageView && strcmp(cn, "_TtC9KakaoTalk15TextMessageView") == 0 &&
+                    VNMediaBadgeVisibleIn(v, container)) {
+                    textMessageView = v;
+                }
+            }
+            // ④ 최종 폴백용 콘텐츠 합집합 — 보이는 비-배지·비-시간·비-프로필 UILabel / UIImageView / ChatTextView
+            if (VNMediaBadgeVisibleIn(v, container) && v.tag != VN_MEDIA_BADGE_TAG &&
+                !VNMediaBadgeAncestorExcluded(v, container)) {
+                BOOL isTextLabel = [v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length > 0;
+                BOOL isImageView = [v isKindOfClass:[UIImageView class]];
+                BOOL isChatText = VNMediaBadgeClassNamed(v, "_TtC10ChatBubble12ChatTextView");
+                if (isTextLabel || isImageView || isChatText) {
+                    CGRect r = [v convertRect:v.bounds toView:container];
+                    if (!VNRectEmpty(r) && r.size.width > 0.5 && r.size.height > 0.5) {
+                        if (!contentAny) { contentUnion = r; contentAny = YES; }
+                        else contentUnion = VNMediaBadgeRectUnion(contentUnion, r);
+                    }
+                }
+            }
+        }
+        if (d < 16) {
+            NSArray<UIView *> *subs = v.subviews;
+            NSUInteger n = subs.count;
+            if (n > 64) n = 64;
+            for (NSUInteger i = 0; i < n && tail < 1024; i++) {
+                queue[tail] = subs[i];
+                depth[tail] = d + 1;
+                tail++;
+            }
+        }
+    }
+
+    // ① BubbleContainerView.bubbleView ivar 프레임 (또는 자기 자신)
+    if (bubbleContainer) {
+        UIView *bv = VNIvarObject(bubbleContainer, "bubbleView");
+        if (bv && [bv isKindOfClass:[UIView class]] && [bv isDescendantOfView:container] &&
+            VNMediaBadgeVisibleIn(bv, container)) {
+            CGRect r = [bv convertRect:bv.bounds toView:container];
+            if (VNMediaBadgeRectPlausible(r, container, cw)) { *outRect = r; return YES; }
+        }
+        if (VNMediaBadgeVisibleIn(bubbleContainer, container)) {
+            CGRect r = [bubbleContainer convertRect:bubbleContainer.bounds toView:container];
+            if (VNMediaBadgeRectPlausible(r, container, cw)) { *outRect = r; return YES; }
+        }
+    }
+    // ② 말풍선 배경 뷰
+    if (bgBest) {
+        CGRect r = [bgBest convertRect:bgBest.bounds toView:container];
+        if (VNMediaBadgeRectPlausible(r, container, cw)) { *outRect = r; return YES; }
+    }
+    // ③ ChatTextView / TextMessageView 의 textLabel (또는 내부 라벨 합집합) + 좌우 12pt 패딩
+    UIView *tv = chatTextView ? chatTextView : textMessageView;
+    if (tv) {
+        UIView *label = nil;
+        if (chatTextView) label = VNIvarObject(chatTextView, "$__lazy_storage_$_textLabel");
+        if (!label && textMessageView) label = VNIvarObject(textMessageView, "textLabel");
+        CGRect r = CGRectMake(0.0, 0.0, 0.0, 0.0);
+        BOOL ok = NO;
+        if (label && [label isKindOfClass:[UILabel class]] && [label isDescendantOfView:container] &&
+            VNMediaBadgeVisibleIn(label, container)) {
+            CGRect lr = [label convertRect:label.bounds toView:container];
+            if (!VNRectEmpty(lr) && lr.size.width > 0.5 && lr.size.height > 0.5) { r = lr; ok = YES; }
+        }
+        if (!ok) ok = VNMediaBadgeUnionLabelsIn(tv, container, &r);
+        if (!ok) {
+            CGRect tr = [tv convertRect:tv.bounds toView:container];
+            if (!VNRectEmpty(tr) && tr.size.width > 0.5 && tr.size.height > 0.5) { r = tr; ok = YES; }
+        }
+        if (ok) {
+            // 말풍선 안쪽 여백 보정 — 좌우 12pt 를 바깥쪽으로 넓히는 방향으로만 패딩한다.
+            r.origin.x -= 12.0;
+            r.size.width += 24.0;
+            if (r.origin.x < 0.0) { r.size.width += r.origin.x; r.origin.x = 0.0; }
+            if (r.origin.x + r.size.width > cw) r.size.width = cw - r.origin.x;
+            if (r.size.width > 0.5) { *outRect = r; return YES; }
+        }
+    }
+    // ④ 보이는 비-배지·비-시간·비-프로필 콘텐츠 전체 bounding box (최종 안전 폴백)
+    if (contentAny && contentUnion.size.width > 0.5 && contentUnion.size.height > 0.5) {
+        *outRect = contentUnion;
+        return YES;
+    }
+    return NO;
+}
+
+// (v13/v22) targetRect 계산: ① mv(MediaMessageCellView) bounds>20 → convertRect
+//   ② (v22) 26.11.1 실측 ChatBubble 클래스 구조(BubbleContainerView.bubbleView → BubbleBackgroundView →
+//           ChatTextView/TextMessageView + 좌우 12pt → 콘텐츠 bounding box)로 찾은 말풍선 영역
+//   ③ 큰 UIImageView/미디어 뷰 (구조 유지)
+//   ④ 못 찾으면 zero rect — VNMediaBadgePlace 가 가장자리 안전 위치로 보낸다(cw - 72.0 고정 폴백 제거).
 static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, UIView *mv, BOOL sent) {
+    (void)cell; (void)sent;
     CGRect target = CGRectMake(0.0, 0.0, 0.0, 0.0);
     BOOL found = NO;
     if (mv && [mv isDescendantOfView:container] && mv.bounds.size.width > 20.0 && mv.bounds.size.height > 20.0) {
@@ -2752,12 +2905,8 @@ static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, U
         if (!VNRectEmpty(r) && r.size.width >= 20.0 && r.size.height >= 20.0) { target = r; found = YES; }
     }
     if (!found) {
-        // (v21) 텍스트 말풍선(또는 mv 가 없는 말풍선)에서 실제 말풍선 뷰를 찾는다.
-        UIView *bubble = VNMediaBadgeFindBubbleTarget(container, container.bounds.size.width);
-        if (bubble) {
-            CGRect r = [bubble convertRect:bubble.bounds toView:container];
-            if (!VNRectEmpty(r) && r.size.width > 24.0 && r.size.height > 20.0) { target = r; found = YES; }
-        }
+        // (v22) 26.11.1 실측 클래스 기반 말풍선 영역(우선순위 ①②③④ 포함).
+        if (VNMediaBadgeFindBubbleRect(container, container.bounds.size.width, &target)) found = YES;
     }
     if (!found) {
         UIView *t = VNMediaBadgeFindTarget(container);
@@ -2766,11 +2915,7 @@ static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, U
             if (!VNRectEmpty(r) && r.size.width >= 20.0 && r.size.height >= 20.0) { target = r; found = YES; }
         }
     }
-    if (!found) {
-        CGFloat cw = container.bounds.size.width;
-        if (sent) target = CGRectMake(cw - 72.0, 8.0, 60.0, 20.0);
-        else target = CGRectMake(56.0, 8.0, 60.0, 20.0);
-    }
+    if (!found) target = CGRectMake(0.0, 0.0, 0.0, 0.0);
     return target;
 }
 
@@ -2779,7 +2924,7 @@ static CGRect VNMediaBadgeTargetRect(UITableViewCell *cell, UIView *container, U
 //       받은: x = statusRect.x (시간 왼쪽 끝 맞춤, x+bw > width-4 → width-bw-4)
 //       보낸: x = statusRect.maxX - bw (시간 오른쪽 끝 맞춤, x<4 → 4)
 //   · statusRect 없음(폴백): 받은 x = target.maxX + 6, 보낸 x = target.x - bw - 6
-//       y = target.maxY - 38 (말풍선 바깥 하단 시간 위)
+//       y = target.maxY - bh - 2 ((v22) 말풍선 하단 정렬 — 이전 maxY - 38 은 짧은 말풍선에서 위로 붙었다)
 //   · 화면 밖 클램프: x>=4, x+bw<=width-4, y>=2, y+bh<=height-2
 static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv) {
     UIView *container = cell ? cell.contentView : nil;
@@ -2810,12 +2955,21 @@ static void VNMediaBadgePlace(UITableViewCell *cell, UILabel *badge, UIView *mv)
             if (x + bw > cw - 4.0) x = cw - bw - 4.0;
         }
     } else {
-        // (v21) 시간이 생략된 말풍선: 실제 말풍선(미디어는 mv, 텍스트는 버블 뷰) 바깥쪽에 배치.
+        // (v22) 시간이 생략된 말풍선: 26.11.1 실제 말풍선(미디어는 mv, 텍스트는 ChatBubble 클래스) 바깥쪽에 배치.
         //   보낸 말풍선 = target.x - bw - 6 / 받은 말풍선 = target.maxX + 6
+        //   y = target.maxY - bh - 2 (말풍선 하단 정렬 — 짧은 말풍선에서도 위로 붙지 않는다)
         CGRect target = VNMediaBadgeTargetRect(cell, container, mv, sent);
-        if (sent) x = target.origin.x - bw - 6.0;
-        else x = target.origin.x + target.size.width + 6.0;
-        y = target.origin.y + target.size.height - 38.0;
+        if (VNRectEmpty(target)) {
+            // (v22) 콘텐츠를 못 찾은 최후 안전 위치: 보낸 건 왼쪽 가장자리, 받은 건 오른쪽 가장자리 바깥.
+            //   예전 cw - 72.0 고정 폴백(말풍선 앞글자를 덮던 위치)으로는 절대 가지 않는다.
+            if (sent) x = 4.0;
+            else x = cw - bw - 4.0;
+            y = ch - bh - 2.0;
+        } else {
+            if (sent) x = target.origin.x - bw - 6.0;
+            else x = target.origin.x + target.size.width + 6.0;
+            y = target.origin.y + target.size.height - bh - 2.0;
+        }
     }
     if (x < 4.0) x = 4.0;
     if (x + bw > cw - 4.0) x = cw - bw - 4.0;
@@ -2954,6 +3108,20 @@ static void VNMediaBadgeUpdate(UITableViewCell *cell) {
         if (!b2 || b2.hidden) return;
         UIView *mv2 = VNFindMediaCellView((UIView *)keepCell);
         VNMediaBadgePlace(keepCell, b2, mv2);
+    });
+    // (v22) Auto Layout 이 끝난 뒤 0.05초에 한 번 더 — 지연 생성 라벨/레이아웃 완료 후 최종 위치에 안착.
+    //   셀 재사용으로 logID 가 바뀌었으면 무시(kVNMediaBadgeKey == expectLog 검사).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!keepCell) return;
+        id cur = objc_getAssociatedObject(keepCell, &kVNMediaBadgeKey);
+        if (![cur isKindOfClass:[NSNumber class]] || [(NSNumber *)cur longLongValue] != expectLog) return;
+        UIView *cv3 = keepCell.contentView;
+        if (!cv3) return;
+        UILabel *b3 = VNMediaBadgeExistingLabel(keepCell);
+        if (!b3 || b3.hidden) return;
+        UIView *mv3 = VNFindMediaCellView((UIView *)keepCell);
+        VNMediaBadgePlace(keepCell, b3, mv3);
     });
 }
 
@@ -4204,7 +4372,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.1 (Fast)";
+            cell.detailTextLabel.text = @"Vanish 1.2 (Fast)";
             cell.textLabel.textColor = [UIColor labelColor];
         } else {
             cell.textLabel.text = @"적용 중인 패치";
