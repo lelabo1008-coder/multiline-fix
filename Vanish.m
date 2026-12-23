@@ -254,6 +254,8 @@
 //                        — (4) 9번 리퀴드 젤리 팝 · 상단 110pt 0.6초 길게 누르기 · 세 손가락 두 번 탭 · hasStatus==YES ·
 //                          미디어 말풍선 배치 · VanishInit 경량 초기화는 그대로 유지.
 //                        — 설정 화면 버전 표기 "Vanish 1.2 (Fast)".
+//                  · Undo 1.0 (Fast) (2026-12-24): 표시 이름 변경 Vanish → Undo (설정 시트 헤더 "Undo", 버전 "Undo 1.0 (Fast)").
+//                        내부 NSUserDefaults 키(vanish.*)·dylib 파일명(Vanish.dylib)·심볼은 그대로 유지.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -4194,7 +4196,7 @@ static void VNHookChatList(void) {
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLabel.text = @"Vanish";
+    titleLabel.text = @"Undo";
     titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
     titleLabel.textColor = [UIColor labelColor];
     [_headerView addSubview:titleLabel];
@@ -4372,11 +4374,11 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Vanish 1.2 (Fast)";
+            cell.detailTextLabel.text = @"Undo 1.0 (Fast)";
             cell.textLabel.textColor = [UIColor labelColor];
         } else {
             cell.textLabel.text = @"적용 중인 패치";
-            cell.detailTextLabel.text = @"MultiKaTalkFix · Vanish(SQL 투영) · 삭제메시지 바이너리 패치";
+            cell.detailTextLabel.text = @"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치";
             cell.textLabel.textColor = [UIColor labelColor];
         }
     }
