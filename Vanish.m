@@ -256,6 +256,15 @@
 //                        — 설정 화면 버전 표기 "Vanish 1.2 (Fast)".
 //                  · Undo 1.0 (Fast) (2026-12-24): 표시 이름 변경 Vanish → Undo (설정 시트 헤더 "Undo", 버전 "Undo 1.0 (Fast)").
 //                        내부 NSUserDefaults 키(vanish.*)·dylib 파일명(Vanish.dylib)·심볼은 그대로 유지.
+//                  · Undo 1.1-test (Fast) (2026-12-26): 26.11.2 테스트 빌드 (설정 화면 버전 "Undo 1.1-test (Fast)").
+//                        (1) ChatListADCollectionCell.preferredLayoutAttributesFittingAttributes: 훅 추가 — 원본 반환
+//                            UICollectionViewLayoutAttributes 의 frame.size.height = 0 (width 유지) → 채팅 목록 중간
+//                            listAD 66pt 공백 제거. 스냅샷/아이템 개수는 건드리지 않음.
+//                        (2) 중복 보이스톡 광고 콜백 훅 2개 제거(VTNativeAdManager nativeAdLoaderDidReceiveAd:,
+//                            VTAdView adViewDidReceiveAd:) → 보이스톡 모듈 무간섭.
+//                        (3) [테스트] VTCallKitManager provider:performEndCallAction: 훅 — 원본 호출 후 0.35초 뒤
+//                            isComplete == NO 이면 [action fulfill] 1회(CallKit 미링크, respondsToSelector 호출).
+//                        내부 NSUserDefaults 키(vanish.*)·dylib 파일명(Vanish.dylib)·심볼은 그대로 유지.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -388,6 +397,25 @@ static void VNAdCellDidMoveToSuperviewHide(id self, SEL _cmd) {
     }
 }
 
+// (Undo 1.1-test) 채팅 목록 인라인 광고 셀(ChatListExtraItem.listAD) 66pt 공백 제거 —
+//   self-sizing 셀의 preferredLayoutAttributesFittingAttributes: 반환값에서 height 만 0 으로 바꾼다(width 유지).
+//   원본 구현을 먼저 호출한 뒤 반환된 UICollectionViewLayoutAttributes 의 frame 만 수정한다.
+static UICollectionViewLayoutAttributes *VNChatListADFittingAttributes(id self, SEL _cmd, UICollectionViewLayoutAttributes *attrs) {
+    IMP orig = VNOrigFor(self, _cmd);
+    UICollectionViewLayoutAttributes *res = nil;
+    if (orig) {
+        res = ((UICollectionViewLayoutAttributes *(*)(id, SEL, UICollectionViewLayoutAttributes *))orig)(self, _cmd, attrs);
+    }
+    if (res) {
+        CGRect f = res.frame;
+        if (f.size.height != 0.0) {
+            f.size.height = 0.0;
+            res.frame = f;
+        }
+    }
+    return res;
+}
+
 static int VNHideAds(void) {
     // (a) SDK 로더: 요청 자체를 막는다(트래킹/과금 요청 없음).
     //     ※ BizBoardProvider -loadWithUserObject:contentObject:duplicateKey: /
@@ -437,8 +465,8 @@ static int VNHideAds(void) {
         //   (위 BrandChipAdLoader 훅과 한 쌍 — 수신 콜백을 막으면 로더가 끝나지 않아
         //    카톡이벤트 페이지가 오류로 떨어진다.)
         { "_TtC10PlusFriend24PlusFriendDataController",             "nativeAdLoaderDidReceiveAds:", NO },
-        { "_TtC9VoiceTalk17VTNativeAdManager",                      "nativeAdLoaderDidReceiveAd:", NO },
-        { "_TtC9VoiceTalk8VTAdView",                                "adViewDidReceiveAd:", NO },
+        // · Undo 1.1-test: 보이스톡 광고 콜백 훅 2개 제거(VTNativeAdManager nativeAdLoaderDidReceiveAd: ·
+        //   VTAdView adViewDidReceiveAd:) — 보이스톡 모듈에 훅을 하나도 걸지 않는다.
     };
     int hooked = 0;
     for (size_t i = 0; i < sizeof(kVNHooks) / sizeof(kVNHooks[0]); i++) {
@@ -469,6 +497,16 @@ static int VNHideAds(void) {
         if (class_getInstanceMethod(c, sel)) {
             VNHookMethod(c, sel, (IMP)VNAdCellDidMoveToSuperviewHide);
             classHooks++;
+        }
+        // (Undo 1.1-test) ChatListADCollectionCell 은 높이도 0 으로 — 채팅 목록 중간 listAD 66pt 공백 제거.
+        //   이 클래스는 preferredLayoutAttributesFittingAttributes: 를 직접 구현하지 않아 class_addMethod 로 추가되고,
+        //   타입 인코딩은 class_getInstanceMethod(= UICollectionViewCell/UICollectionReusableView 구현) 에서 얻는다.
+        if (VNCStrContainsCI(kAdCells[i], "ChatListADCollectionCell")) {
+            SEL fitSel = @selector(preferredLayoutAttributesFittingAttributes:);
+            if (class_getInstanceMethod(c, fitSel)) {
+                VNHookMethod(c, fitSel, (IMP)VNChatListADFittingAttributes);
+                classHooks++;
+            }
         }
     }
     (void)classHooks;
@@ -544,6 +582,59 @@ static void VNHookMethod(Class cls, SEL sel, IMP newIMP) {
     if (!cls) return;
     IMP prev = VNAddOverride(cls, sel, newIMP);
     if (prev) VNOrigStore(cls, sel, prev);
+}
+
+#pragma mark - 1-c) (Undo 1.1-test) CallKit 종료 액션 0.35초 안전 폴백 (테스트)
+
+// 26.11.2 실측: _TtC9VoiceTalk16VTCallKitManager -provider:performEndCallAction: (타입 인코딩 v32@0:8@16@24).
+//   원본(Swift) 구현을 먼저 그대로 호출한 뒤, 0.35초 뒤 CXEndCallAction 이 아직 미완료(isComplete == NO)면
+//   [action fulfill] 을 1회 호출해 CallKit 화면이 '통화 실패' 타임아웃까지 남지 않게 한다(테스트 전용).
+//   CallKit 프레임워크를 링크하지 않는다 — isComplete/fulfill 모두 respondsToSelector + 런타임 호출.
+@protocol VNCallKitActionProto <NSObject>
+- (BOOL)isComplete;
+- (void)fulfill;
+@end
+
+static char kVNEndCallScheduledKey;
+
+static void VNCallKitEndFallbackFulfill(id action) {
+    @try {
+        id<VNCallKitActionProto> a = (id<VNCallKitActionProto>)action;
+        if ([a respondsToSelector:@selector(isComplete)] && [a isComplete]) return;
+        if ([a respondsToSelector:@selector(fulfill)]) {
+            [a fulfill];
+            NSLog(@"[Undo] CallKit end fallback fulfill fired");
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+static void VNCallKitPerformEndCallAction(id self, SEL _cmd, id provider, id action) {
+    IMP orig = VNOrigFor(self, _cmd);
+    if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, provider, action);
+    if (!action) return;
+    @try {
+        if (objc_getAssociatedObject(action, &kVNEndCallScheduledKey)) return;   // 같은 action 중복 예약 금지
+        objc_setAssociatedObject(action, &kVNEndCallScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } @catch (NSException *ex) {
+        return;
+    }
+    __weak id weakAction = action;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id a = weakAction;
+        if (a) VNCallKitEndFallbackFulfill(a);
+    });
+}
+
+static int VNInstallCallKitTestHook(void) {
+    Class cls = objc_getClass("_TtC9VoiceTalk16VTCallKitManager");
+    if (!cls) return 0;
+    SEL sel = NSSelectorFromString(@"provider:performEndCallAction:");
+    if (!class_getInstanceMethod(cls, sel)) return 0;
+    VNHookMethod(cls, sel, (IMP)VNCallKitPerformEndCallAction);
+    return 1;
 }
 
 // (v6) v3~v5 에서 탭 공백(채팅 탭 상단 · 오픈채팅 탭 위/아래 · 더보기 중간)을 줄이려고
@@ -4374,7 +4465,7 @@ static void VNHookChatList(void) {
     } else {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Undo 1.0 (Fast)";
+            cell.detailTextLabel.text = @"Undo 1.1-test (Fast)";
             cell.textLabel.textColor = [UIColor labelColor];
         } else {
             cell.textLabel.text = @"적용 중인 패치";
@@ -4845,6 +4936,7 @@ static void VanishInit(void) {
     if (ads) {
         adHooks = VNHideAds();
     }
+    int callKitHook = VNInstallCallKitTestHook();   // (Undo 1.1-test)
 
     // 무거운 훅(흔들기 window/application 훅 · 미디어 배지 willDisplayCell 훅)과 요약 로그는
     // 메인큐로 미뤄 앱 실행(스플래시) 전에 동기로 블로킹하지 않게 한다.
@@ -4858,9 +4950,9 @@ static void VanishInit(void) {
         VNInstallShakeHooks();
         // (v21) 흔들기 외 설정 열기 제스처 — 윈도우가 준비된 뒤에만 지연 설치(constructor 추가 비용 0).
         VNInstallSettingsOpenGestures();
-        NSLog(@"[Vanish] Fast ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu",
+        NSLog(@"[Vanish] Fast ready — ads hooks %d, sql GRDB %@ main %@, rebound %d, badge %@, decrypt %@, deletedIds %lu, callkit %d",
               adHooks, vnLaneGRDBReady ? @"ok" : @"skip", vnLaneMainReady ? @"ok" : @"skip",
               vnReboundSlots, vnBadgeEnabled ? @"on" : @"off", vnCryptHooked ? @"ok" : @"skip",
-              (unsigned long)vn_deleted_store_count());
+              (unsigned long)vn_deleted_store_count(), callKitHook);
     });
 }
