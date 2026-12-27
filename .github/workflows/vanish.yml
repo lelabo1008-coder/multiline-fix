@@ -5,7 +5,7 @@ on:
     paths: ['Vanish.m', '.github/workflows/vanish.yml']
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - run: |
