@@ -321,7 +321,7 @@
 //                              애니메이션 꼬리(프레임 34~35) 때문이었고 최종 상태는 등간격. heightForRow / estimatedHeightForRow 의 0.0 반환 유지.
 //                        — (3) didMoveToWindow 보완 훅에 _TtC9KakaoTalk15ChatsListAdCell 추가(오픈채팅 1-2 광고 행, 66pt).
 //                              기존 OpenChatsFeedADTableViewCell 훅과 같은 VNOCAdCellDidMoveToWindow 사용 — 이름 기반 판별이고 UITableView 체인이 없으면 무동작.
-//                        — (4) 그 외 1.2.3 의 기능(테마 10종·스위치 48×28·스위처·내부 키·Undo 1.1 훅·오프셋)은 그대로 유지.
+//                        — (4) 그 외 1.2.3 의 기능(테마 10종·스위치 48×28·스위처·내부 키·Undo 1.1 훅·오프셋)은 그대로.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
