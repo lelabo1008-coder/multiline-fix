@@ -265,18 +265,30 @@
 //                        (3) [테스트] VTCallKitManager provider:performEndCallAction: 훅 — 원본 호출 후 0.35초 뒤
 //                            isComplete == NO 이면 [action fulfill] 1회(CallKit 미링크, respondsToSelector 호출).
 //                        내부 NSUserDefaults 키(vanish.*)·dylib 파일명(Vanish.dylib)·심볼은 그대로 유지.
+//                  · Undo 1.1 (Fast) (2026-12-27): 표시 문자열을 "Undo 1.1 (Fast)" 로 정리(동작 동일).
+//                  · Undo 1.2 (Fast) (2026-12-28): 흔들기 팝업을 다크 글라스 UI 로 전면 개편.
+//                        — 흰 설정 테이블 카드를 다크 글라스 카드로 교체, 미니앱 시안 work/undo_popup_themes/index.html 의
+//                          10종 테마(오로라·골드·네온·홀로·젤리·크롬·오션·매트릭스·스페이스·선셋, 기본 space 스페이스 워프)를
+//                          UIKit + CoreAnimation(QuartzCore) 으로 구현. 테두리 회전·광택 스윕·별빛 트윙클·워프 스트릭·
+//                          매트릭스 스캔라인·글리프 낙하·물방울 상승·크롬 슬라이드·네뷸라 블롭·holo 3D 기울이기.
+//                        — 헤더 '테마' 스와치 서랍(5열×2행) + 푸터 ‹ 테마명 › 순환 스위처 추가,
+//                          선택 테마는 클론 번들별 NSUserDefaults("vanish.popup.theme.v1") 에 저장.
+//                        — 기존 토글 5개·안내 3행·동작·내부 키·Undo 1.1 훅(66pt 공백·보이스톡 콜백 제거·CallKit 0.35s 폴백) 그대로 유지.
+//                        — 표시 버전 "Undo 1.2 (Fast)". 빌드 워크플로에 -framework QuartzCore 추가(공개 프레임워크).
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
 #include <ctype.h>
 #include <stdarg.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -294,6 +306,7 @@ static NSString *const kKeySetupDone   = @"vanish.setup.done";
 static NSString *const kKeyProjection  = @"vanish.deleted.projection";
 static NSString *const kKeyBadge       = @"vanish.deleted.badge";
 static NSString *const kKeyDeletedIds  = @"vanish.deleted.ids.v1";   // (v17) 실시간 삭제 (chatId:logId) 영구 저장
+static NSString *const kKeyPopupTheme = @"vanish.popup.theme.v1";   // (Undo 1.2) 팝업 테마 키 (클론 번들별)
 
 static BOOL VNIsKakaoTalk(void) {
     NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"";
@@ -4216,41 +4229,861 @@ static void VNHookChatList(void) {
     VNLog(@"[Vanish][chatlist] hook installed (willDisplayCell, %s)", types);
 }
 
-#pragma mark - 3) 설정 화면
+#pragma mark - 3) 설정 화면 (Undo 1.2 — 다크 글라스 팝업 · 10종 테마)
 
-// (v21) 설정 카드는 가운데 플로팅 카드(폭 최대 350pt · 모서리 24pt · 그림자)로 띄운다.
-//   배경은 UIVisualEffectView(어두운 시스템 블러)가 페이드 인되고, 바깥을 탭하면 닫힌다.
-//   등장 전환은 미니앱 시안 9번 '리퀴드 젤리 팝' —
-//     scale(0.45) → (1.12, 0.88) → (0.95, 1.06) → (1.03, 0.98) → identity (0.62초)
-//   전환이 끝나면 반드시 CGAffineTransformIdentity 로 정착시켜 @3x 텍스트·라인이 흐려지지 않게 한다.
-//   (shouldRasterize 없음 · 그림자는 layoutSubviews 에서 shadowPath 고정)
-@interface VNSettingsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) UITableView *table;
+// (Undo 1.2) 흔들기 팝업(설정 카드)을 다크 글라스 UI 로 교체한다.
+//   · 미니앱 시안 work/undo_popup_themes/index.html 의 10종 테마(기본: space 스페이스 워프)를
+//     UIKit + CoreAnimation(QuartzCore)으로 구현 — 색·구성·전환을 시안과 같게 맞춘다.
+//   · 테마는 팝업 안 두 스위처(헤더 '테마' 5열×2행 스와치 서랍 · 푸터 ‹ 테마명 › 순환)로 바꾸고
+//     NSUserDefaults 키 vanish.popup.theme.v1 에 클론 번들별로 저장한다.
+//   · 기존 Undo 1.1 기능·토글 5개(광고 숨김 · 삭제된 메시지 보기 · [삭제됨] 표시 ·
+//     흔들어서 메뉴 열기 · 진동 피드백)와 안내 3행(상단 길게 누르기 · 버전 · 적용 중인 패치),
+//     동작·내부 키는 그대로 유지한다.
+//   · 타이머 없음 — 반복 연출은 CoreAnimation 반복 애니메이션에만 맡기고, 파티클은 순간 버스트 후
+//     CATransaction 완료 블록에서 레이어를 일괄 제거한다(메모리/CPU 가볍게, 메인스레드 블로킹 없음).
+
+#define VN_POPUP_THEME_DEFAULT_INDEX 8   // space (스페이스 워프)
+
+typedef NS_ENUM(NSInteger, VNFxMode) {
+    VNFxNone = 0,
+    VNFxStars,      // space: 별빛 트윙클
+    VNFxScan,       // matrix: CRT 스캔라인 + 스캔 바
+    VNFxOcean,      // ocean: 아쿠아 물결 블롭 드리프트
+    VNFxChrome,     // chrome: 실버 그라데이션 슬라이드
+    VNFxSunset      // sunset: 노을 네뷸라 블롭 드리프트
+};
+
+typedef NS_ENUM(NSInteger, VNBurstMode) {
+    VNBurstNone = 0,
+    VNBurstSpark,   // 별가루/스파크 방사
+    VNBurstWarp,    // 스페이스 워프 스트릭
+    VNBurstBubble,  // 물방울 상승
+    VNBurstMatrix,  // 01UNDO$# 글리프 낙하
+    VNBurstDust     // 금빛 먼지
+};
+
+static UIColor *VNHexColor(uint32_t rgb, CGFloat alpha) {
+    return [UIColor colorWithRed:((CGFloat)((rgb >> 16) & 0xFFU)) / 255.0
+                           green:((CGFloat)((rgb >> 8) & 0xFFU)) / 255.0
+                            blue:((CGFloat)(rgb & 0xFFU)) / 255.0
+                           alpha:alpha];
+}
+
+static NSArray *VNCGColors(NSArray *colors) {
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:colors.count];
+    for (UIColor *c in colors) {
+        [a addObject:(__bridge id)c.CGColor];
+    }
+    return a;
+}
+
+static inline CGFloat VNRand01(void) {
+    return (CGFloat)arc4random_uniform(10000U) / 10000.0;
+}
+
+static void VNLightHaptic(void) {
+    if (![NSThread isMainThread]) return;
+    if (!VNBool(kKeyHaptics, YES)) return;
+    UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [g prepare];
+    [g impactOccurred];
+}
+
+#pragma mark - 3-a) 무링크 CoreAnimation 헬퍼 (QuartzCore 프레임워크 링크 심볼 미참조)
+
+// 빌드 워크플로(vanish.yml)는 -framework Foundation -framework UIKit 만 링크한다(워크플로 파일은 수정 불가).
+// CoreAnimation(QuartzCore) 클래스는 objc_getClass 로, 상수는 dlsym 으로 런타임 조회하고,
+// 3D 행렬 연산(CATransform3D*)은 자체 구현한다. 메시지 전송은 모두 objc_msgSend 경유라 링크 심볼이 없다.
+
+static Class VNCAClassNamed(const char *name) {
+    return (Class)objc_getClass(name);
+}
+
+static id VNCAClassObject(const char *name) {
+    Class c = (Class)objc_getClass(name);
+    if (!c) return nil;
+    id obj = [(id)c alloc];
+    return [obj init];
+}
+
+static NSString *VNCAConstString(const char *sym) {
+    static void *lib = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lib = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY | RTLD_LOCAL);
+    });
+    if (!lib) return nil;
+    void *addr = dlsym(lib, sym);
+    if (!addr) return nil;
+    const void *cf = *(const void * const *)addr;
+    if (!cf) return nil;
+    return (__bridge NSString *)cf;
+}
+
+static CALayer *VNNewLayer(void) { return (CALayer *)VNCAClassObject("CALayer"); }
+static CAGradientLayer *VNNewGradientLayer(void) { return (CAGradientLayer *)VNCAClassObject("CAGradientLayer"); }
+static CAReplicatorLayer *VNNewReplicatorLayer(void) { return (CAReplicatorLayer *)VNCAClassObject("CAReplicatorLayer"); }
+static CATextLayer *VNNewTextLayer(void) { return (CATextLayer *)VNCAClassObject("CATextLayer"); }
+
+static id VNNewBasicAnimation(NSString *keyPath) {
+    Class c = VNCAClassNamed("CABasicAnimation");
+    return c ? [(id)c animationWithKeyPath:keyPath] : nil;
+}
+static id VNNewKeyframeAnimation(NSString *keyPath) {
+    Class c = VNCAClassNamed("CAKeyframeAnimation");
+    return c ? [(id)c animationWithKeyPath:keyPath] : nil;
+}
+static id VNNewAnimationGroup(void) {
+    Class c = VNCAClassNamed("CAAnimationGroup");
+    return c ? [(id)c animation] : nil;
+}
+static id VNNewTimingCurve(float c1x, float c1y, float c2x, float c2y) {
+    Class c = VNCAClassNamed("CAMediaTimingFunction");
+    return c ? [(id)c functionWithControlPoints:c1x :c1y :c2x :c2y] : nil;
+}
+static id VNCurveLinear(void) { return VNNewTimingCurve(0.0f, 0.0f, 1.0f, 1.0f); }
+static id VNCurveEaseIn(void) { return VNNewTimingCurve(0.42f, 0.0f, 1.0f, 1.0f); }
+static id VNCurveEaseOut(void) { return VNNewTimingCurve(0.0f, 0.0f, 0.58f, 1.0f); }
+static id VNCurveEaseInOut(void) { return VNNewTimingCurve(0.42f, 0.0f, 0.58f, 1.0f); }
+
+static id VNTxn(void) { return (id)VNCAClassNamed("CATransaction"); }
+
+static NSString *VNGradConic(void) { return VNCAConstString("VNGradConic()") ?: @"conic"; }
+static NSString *VNGradAxial(void) { return VNCAConstString("VNGradAxial()") ?: @"axial"; }
+static NSString *VNGradRadial(void) { return VNCAConstString("VNGradRadial()") ?: @"radial"; }
+static NSString *VNTextAlignCenter(void) { return VNCAConstString("VNTextAlignCenter()") ?: @"center"; }
+
+// CATransform3D — 4x4 행렬(행 벡터 규약) 자체 연산 (QuartzCore 함수 미참조)
+static CATransform3D VN3DFromArray(const CGFloat m[16]) {
+    CATransform3D t;
+    t.m11 = m[0];  t.m12 = m[1];  t.m13 = m[2];  t.m14 = m[3];
+    t.m21 = m[4];  t.m22 = m[5];  t.m23 = m[6];  t.m24 = m[7];
+    t.m31 = m[8];  t.m32 = m[9];  t.m33 = m[10]; t.m34 = m[11];
+    t.m41 = m[12]; t.m42 = m[13]; t.m43 = m[14]; t.m44 = m[15];
+    return t;
+}
+static void VN3DToArray(CATransform3D t, CGFloat m[16]) {
+    m[0] = t.m11;  m[1] = t.m12;  m[2] = t.m13;  m[3] = t.m14;
+    m[4] = t.m21;  m[5] = t.m22;  m[6] = t.m23;  m[7] = t.m24;
+    m[8] = t.m31;  m[9] = t.m32;  m[10] = t.m33; m[11] = t.m34;
+    m[12] = t.m41; m[13] = t.m42; m[14] = t.m43; m[15] = t.m44;
+}
+static CATransform3D VN3DIdentity(void) {
+    const CGFloat m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    return VN3DFromArray(m);
+}
+static CATransform3D VN3DMul(CATransform3D a, CATransform3D b) {
+    CGFloat A[16], B[16], R[16];
+    VN3DToArray(a, A);
+    VN3DToArray(b, B);
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            R[r * 4 + c] = A[r * 4 + 0] * B[0 * 4 + c] + A[r * 4 + 1] * B[1 * 4 + c] +
+                           A[r * 4 + 2] * B[2 * 4 + c] + A[r * 4 + 3] * B[3 * 4 + c];
+        }
+    }
+    return VN3DFromArray(R);
+}
+static CATransform3D VN3DTranslate(CATransform3D t, CGFloat tx, CGFloat ty, CGFloat tz) {
+    CATransform3D tr = VN3DIdentity();
+    tr.m41 = tx; tr.m42 = ty; tr.m43 = tz;
+    return VN3DMul(t, tr);
+}
+static CATransform3D VN3DScale(CATransform3D t, CGFloat sx, CGFloat sy, CGFloat sz) {
+    CATransform3D sc = VN3DIdentity();
+    sc.m11 = sx; sc.m22 = sy; sc.m33 = sz;
+    return VN3DMul(t, sc);
+}
+static CATransform3D VN3DRotate(CATransform3D t, CGFloat angle, CGFloat x, CGFloat y, CGFloat z) {
+    CGFloat len = sqrt(x * x + y * y + z * z);
+    if (len < 1e-9) return t;
+    x /= len; y /= len; z /= len;
+    CGFloat c = cos(angle), s = sin(angle), cc = 1.0 - c;
+    CATransform3D r = VN3DIdentity();
+    r.m11 = c + x * x * cc;     r.m12 = x * y * cc + z * s;  r.m13 = x * z * cc - y * s;
+    r.m21 = y * x * cc - z * s; r.m22 = c + y * y * cc;      r.m23 = y * z * cc + x * s;
+    r.m31 = z * x * cc + y * s; r.m32 = z * y * cc - x * s;  r.m33 = c + z * z * cc;
+    return VN3DMul(t, r);
+}
+static CATransform3D VN3DTranslation(CGFloat tx, CGFloat ty, CGFloat tz) {
+    CATransform3D t = VN3DIdentity();
+    t.m41 = tx; t.m42 = ty; t.m43 = tz;
+    return t;
+}
+
+#pragma mark - 3-a) 테마 정의 (10종)
+
+@interface VNTheme : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, copy) NSString *shortName;
+@property (nonatomic, copy) NSString *fullName;
+@property (nonatomic, copy) NSString *sub;
+@property (nonatomic, strong) NSArray *borderColors;     // UIColor[]
+@property (nonatomic, assign) BOOL borderConic;
+@property (nonatomic, assign) CGFloat spin;              // 회전 주기(초), 0 = 없음
+@property (nonatomic, assign) BOOL borderPulse;          // neon
+@property (nonatomic, assign) CGPoint borderStart, borderEnd;
+@property (nonatomic, strong) NSArray *innerColors;
+@property (nonatomic, strong) NSArray *innerLocs;
+@property (nonatomic, assign) BOOL innerRadial;
+@property (nonatomic, assign) CGPoint innerStart, innerEnd;
+@property (nonatomic, strong) UIColor *accent;
+@property (nonatomic, strong) UIColor *switchA, *switchB, *glow;
+@property (nonatomic, strong) UIColor *rowBg, *rowBorder;
+@property (nonatomic, strong) NSArray *swatch;
+@property (nonatomic, assign) BOOL swatchConic;
+@property (nonatomic, assign) VNFxMode fx;
+@property (nonatomic, assign) VNBurstMode burst;
+@property (nonatomic, strong) NSArray *burstColors;
+@property (nonatomic, assign) BOOL flipIn;
+@end
+
+@implementation VNTheme
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _borderStart = CGPointMake(0.0, 0.0);
+        _borderEnd = CGPointMake(1.0, 1.0);
+        _innerStart = CGPointMake(0.05, 0.0);
+        _innerEnd = CGPointMake(0.95, 1.0);
+        _rowBg = [UIColor colorWithWhite:1.0 alpha:0.07];
+        _rowBorder = [UIColor colorWithWhite:1.0 alpha:0.10];
+    }
+    return self;
+}
+@end
+
+static NSArray *VNThemes(void) {
+    static NSArray *themes = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *a = [NSMutableArray arrayWithCapacity:10];
+
+        // 1. 오로라 프리즘
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"aurora"; t.shortName = @"오로라"; t.fullName = @"오로라 프리즘";
+            t.sub = @"프리즘 테두리 회전 · 광택 스윕";
+            t.borderColors = @[VNHexColor(0x4ef2ff, 1.0), VNHexColor(0x7c5cff, 1.0), VNHexColor(0xff58c4, 1.0),
+                               VNHexColor(0xffd86f, 1.0), VNHexColor(0x4ef2ff, 1.0)];
+            t.borderConic = YES; t.spin = 5.5;
+            t.innerColors = @[VNHexColor(0x161a2e, 0.88), VNHexColor(0x0c0f1c, 0.92)];
+            t.accent = VNHexColor(0x9fe8ff, 1.0);
+            t.switchA = VNHexColor(0x43e5ff, 1.0); t.switchB = VNHexColor(0x8b5cf6, 1.0);
+            t.glow = VNHexColor(0x7296ff, 0.65);
+            t.swatch = @[VNHexColor(0x4ef2ff, 1.0), VNHexColor(0x7c5cff, 1.0), VNHexColor(0xff58c4, 1.0), VNHexColor(0xffd86f, 1.0)];
+            t.swatchConic = YES;
+            t.fx = VNFxNone; t.burst = VNBurstSpark;
+            t.burstColors = @[VNHexColor(0x4ef2ff, 1.0), VNHexColor(0xa78bfa, 1.0), VNHexColor(0xff58c4, 1.0), VNHexColor(0xfde68a, 1.0)];
+            t.flipIn = NO;
+            [a addObject:t];
+        }
+        // 2. 옵시디언 골드 (GV90)
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"gold"; t.shortName = @"골드"; t.fullName = @"옵시디언 골드";
+            t.sub = @"GV90 매트 블랙 · 샴페인 골드";
+            t.borderColors = @[VNHexColor(0x8c6d46, 1.0), VNHexColor(0xe6cfa9, 1.0), VNHexColor(0x6b5335, 1.0),
+                               VNHexColor(0xc9a97e, 1.0), VNHexColor(0x8c6d46, 1.0)];
+            t.borderConic = YES; t.spin = 8.0;
+            t.innerColors = @[VNHexColor(0x141311, 0.94), VNHexColor(0x0b0b0d, 0.96)];
+            t.accent = VNHexColor(0xe2c598, 1.0);
+            t.switchA = VNHexColor(0xd8ba8d, 1.0); t.switchB = VNHexColor(0x9d7a4f, 1.0);
+            t.glow = VNHexColor(0xc9a97e, 0.52);
+            t.rowBg = VNHexColor(0xc9a97e, 0.06); t.rowBorder = VNHexColor(0xc9a97e, 0.16);
+            t.swatch = @[VNHexColor(0xf5deb3, 1.0), VNHexColor(0xc9a97e, 1.0), VNHexColor(0x8c6d46, 1.0)];
+            t.fx = VNFxNone; t.burst = VNBurstNone;
+            t.flipIn = NO;
+            [a addObject:t];
+        }
+        // 3. 네온 펄스
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"neon"; t.shortName = @"네온"; t.fullName = @"네온 펄스";
+            t.sub = @"시안·마젠타 글로우 · 펄스 링";
+            t.borderColors = @[VNHexColor(0x00f0ff, 1.0), VNHexColor(0xff2a85, 1.0), VNHexColor(0x00f0ff, 1.0)];
+            t.borderConic = NO; t.borderPulse = YES;
+            t.innerColors = @[VNHexColor(0x070c18, 0.93), VNHexColor(0x0e0716, 0.95)];
+            t.accent = VNHexColor(0x5ceeff, 1.0);
+            t.switchA = VNHexColor(0x00e5ff, 1.0); t.switchB = VNHexColor(0xff2a85, 1.0);
+            t.glow = VNHexColor(0x00f0ff, 0.60);
+            t.rowBg = VNHexColor(0x00f0ff, 0.05); t.rowBorder = VNHexColor(0x00f0ff, 0.18);
+            t.swatch = @[VNHexColor(0x00f0ff, 1.0), VNHexColor(0xff2a85, 1.0), VNHexColor(0xffffff, 1.0)];
+            t.fx = VNFxNone; t.burst = VNBurstSpark;
+            t.burstColors = @[VNHexColor(0x00f0ff, 1.0), VNHexColor(0xff2a85, 1.0), VNHexColor(0xffffff, 1.0)];
+            t.flipIn = YES;
+            [a addObject:t];
+        }
+        // 4. 홀로그램 3D
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"holo"; t.shortName = @"홀로"; t.fullName = @"홀로그램 3D";
+            t.sub = @"카드를 손가락으로 기울여 보세요";
+            t.borderColors = @[VNHexColor(0xffffff, 0.85), VNHexColor(0x7ddcff, 0.90),
+                               VNHexColor(0xff96eb, 0.90), VNHexColor(0xfff4b4, 0.85)];
+            t.borderConic = NO;
+            t.innerColors = @[VNHexColor(0x1e2434, 0.84), VNHexColor(0x111622, 0.92)];
+            t.accent = VNHexColor(0xe6f6ff, 1.0);
+            t.switchA = VNHexColor(0x8ee5ff, 1.0); t.switchB = VNHexColor(0xff99df, 1.0);
+            t.glow = VNHexColor(0xaadcff, 0.55);
+            t.rowBorder = [UIColor colorWithWhite:1.0 alpha:0.14];
+            t.swatch = @[VNHexColor(0xffffff, 1.0), VNHexColor(0x8ee5ff, 1.0), VNHexColor(0xff99df, 1.0)];
+            t.fx = VNFxNone; t.burst = VNBurstNone;
+            t.flipIn = YES;
+            [a addObject:t];
+        }
+        // 5. 젤리 파티클
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"jelly"; t.shortName = @"젤리"; t.fullName = @"젤리 파티클";
+            t.sub = @"리퀴드 젤리 팝 + 별가루 버스트";
+            t.borderColors = @[VNHexColor(0x7c3aed, 1.0), VNHexColor(0x3b82f6, 1.0), VNHexColor(0xec4899, 1.0),
+                               VNHexColor(0xf59e0b, 1.0), VNHexColor(0x7c3aed, 1.0)];
+            t.borderConic = YES; t.spin = 4.2;
+            t.innerColors = @[VNHexColor(0x20103a, 0.89), VNHexColor(0x0f122e, 0.94)];
+            t.accent = VNHexColor(0xf9a8d4, 1.0);
+            t.switchA = VNHexColor(0xec4899, 1.0); t.switchB = VNHexColor(0xf59e0b, 1.0);
+            t.glow = VNHexColor(0xec4899, 0.58);
+            t.swatch = @[VNHexColor(0x7c3aed, 1.0), VNHexColor(0xec4899, 1.0), VNHexColor(0xf59e0b, 1.0)];
+            t.fx = VNFxNone; t.burst = VNBurstSpark;
+            t.burstColors = @[VNHexColor(0xfde047, 1.0), VNHexColor(0xf472b6, 1.0), VNHexColor(0x60a5fa, 1.0), VNHexColor(0xa78bfa, 1.0)];
+            t.flipIn = NO;
+            [a addObject:t];
+        }
+        // 6. 리퀴드 크롬
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"chrome"; t.shortName = @"크롬"; t.fullName = @"리퀴드 크롬";
+            t.sub = @"녹은 실버 메탈 광택 · 플래티넘";
+            t.borderColors = @[VNHexColor(0xffffff, 1.0), VNHexColor(0x7e8794, 1.0), VNHexColor(0xe9edf2, 1.0),
+                               VNHexColor(0x383f4a, 1.0), VNHexColor(0xf5f7fa, 1.0), VNHexColor(0x6d7684, 1.0),
+                               VNHexColor(0xffffff, 1.0)];
+            t.borderConic = YES; t.spin = 5.8;
+            t.innerColors = @[VNHexColor(0x2c313a, 0.92), VNHexColor(0x101318, 0.97), VNHexColor(0x383e48, 0.88)];
+            t.innerLocs = @[@0.0, @0.58, @1.0];
+            t.accent = VNHexColor(0xeef2f7, 1.0);
+            t.switchA = VNHexColor(0xf8fafc, 1.0); t.switchB = VNHexColor(0x94a3b8, 1.0);
+            t.glow = VNHexColor(0xe2e8f0, 0.50);
+            t.rowBg = [UIColor colorWithWhite:1.0 alpha:0.07]; t.rowBorder = VNHexColor(0xe2e8f0, 0.20);
+            t.swatch = @[VNHexColor(0xffffff, 1.0), VNHexColor(0xcbd5e1, 1.0), VNHexColor(0x94a3b8, 1.0)];
+            t.fx = VNFxChrome; t.burst = VNBurstNone;
+            t.flipIn = YES;
+            [a addObject:t];
+        }
+        // 7. 딥 오션
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"ocean"; t.shortName = @"오션"; t.fullName = @"딥 오션";
+            t.sub = @"일렁이는 물결 윤슬 · 아쿠아 글래스";
+            t.borderColors = @[VNHexColor(0x06b6d4, 1.0), VNHexColor(0x0ea5e9, 1.0), VNHexColor(0x2dd4bf, 1.0),
+                               VNHexColor(0x1d4ed8, 1.0), VNHexColor(0x06b6d4, 1.0)];
+            t.borderConic = YES; t.spin = 7.2;
+            t.innerColors = @[VNHexColor(0x06263a, 0.88), VNHexColor(0x041426, 0.95)];
+            t.accent = VNHexColor(0x86e9f5, 1.0);
+            t.switchA = VNHexColor(0x2dd4bf, 1.0); t.switchB = VNHexColor(0x0284c7, 1.0);
+            t.glow = VNHexColor(0x2dd4bf, 0.62);
+            t.rowBg = VNHexColor(0x0e7490, 0.16); t.rowBorder = VNHexColor(0x5eead4, 0.20);
+            t.swatch = @[VNHexColor(0x99f6e4, 1.0), VNHexColor(0x38bdf8, 1.0), VNHexColor(0x2dd4bf, 1.0)];
+            t.fx = VNFxOcean; t.burst = VNBurstBubble;
+            t.burstColors = @[VNHexColor(0x99f6e4, 1.0), VNHexColor(0x38bdf8, 1.0), VNHexColor(0x2dd4bf, 1.0), VNHexColor(0xe0f2fe, 1.0)];
+            t.flipIn = NO;
+            [a addObject:t];
+        }
+        // 8. 사이버 매트릭스
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"matrix"; t.shortName = @"매트릭스"; t.fullName = @"사이버 매트릭스";
+            t.sub = @"CRT SCANLINE // PHOSPHOR GREEN";
+            t.borderColors = @[VNHexColor(0x22c55e, 1.0), VNHexColor(0x059669, 1.0), VNHexColor(0x4ade80, 1.0), VNHexColor(0x065f46, 1.0)];
+            t.borderConic = NO;
+            t.borderStart = CGPointMake(0.15, 0.0); t.borderEnd = CGPointMake(0.85, 1.0);
+            t.innerColors = @[VNHexColor(0x030e09, 0.95), VNHexColor(0x020906, 0.97)];
+            t.accent = VNHexColor(0x4ade80, 1.0);
+            t.switchA = VNHexColor(0x22c55e, 1.0); t.switchB = VNHexColor(0x15803d, 1.0);
+            t.glow = VNHexColor(0x4ade80, 0.68);
+            t.rowBg = VNHexColor(0x14532d, 0.18); t.rowBorder = VNHexColor(0x4ade80, 0.22);
+            t.swatch = @[VNHexColor(0x4ade80, 1.0), VNHexColor(0x22c55e, 1.0), VNHexColor(0x065f46, 1.0)];
+            t.fx = VNFxScan; t.burst = VNBurstMatrix;
+            t.burstColors = @[VNHexColor(0x4ade80, 1.0), VNHexColor(0x22c55e, 1.0), VNHexColor(0xbbf7d0, 1.0)];
+            t.flipIn = YES;
+            [a addObject:t];
+        }
+        // 9. 스페이스 워프 (기본)
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"space"; t.shortName = @"스페이스"; t.fullName = @"스페이스 워프";
+            t.sub = @"밤하늘 별빛 · 워프 스트릭 연출";
+            t.borderColors = @[VNHexColor(0x6366f1, 1.0), VNHexColor(0x1e1b4b, 1.0), VNHexColor(0x38bdf8, 1.0),
+                               VNHexColor(0xa855f7, 1.0), VNHexColor(0x6366f1, 1.0)];
+            t.borderConic = YES; t.spin = 9.0;
+            t.innerColors = @[VNHexColor(0x28225c, 0.92), VNHexColor(0x070918, 0.97)];
+            t.innerLocs = @[@0.0, @0.68];
+            t.innerRadial = YES;
+            t.innerStart = CGPointMake(0.5, 0.0); t.innerEnd = CGPointMake(1.0, 0.70);
+            t.accent = VNHexColor(0xbcc8ff, 1.0);
+            t.switchA = VNHexColor(0x6366f1, 1.0); t.switchB = VNHexColor(0x38bdf8, 1.0);
+            t.glow = VNHexColor(0x6366f1, 0.56);
+            t.rowBg = VNHexColor(0x4338ca, 0.14); t.rowBorder = VNHexColor(0xa5b4fc, 0.18);
+            t.swatch = @[VNHexColor(0x6366f1, 1.0), VNHexColor(0x38bdf8, 1.0), VNHexColor(0xa855f7, 1.0)];
+            t.fx = VNFxStars; t.burst = VNBurstWarp;
+            t.burstColors = @[VNHexColor(0xffffff, 1.0), VNHexColor(0xbae6fd, 1.0), VNHexColor(0xc4b5fd, 1.0), VNHexColor(0x818cf8, 1.0)];
+            t.flipIn = YES;
+            [a addObject:t];
+        }
+        // 10. 선셋 네뷸라
+        {
+            VNTheme *t = [[VNTheme alloc] init];
+            t.key = @"sunset"; t.shortName = @"선셋"; t.fullName = @"선셋 네뷸라";
+            t.sub = @"노을빛 코랄·바이올렛 · 금빛 먼지";
+            t.borderColors = @[VNHexColor(0xfb7185, 1.0), VNHexColor(0xf97316, 1.0), VNHexColor(0xfbbf24, 1.0),
+                               VNHexColor(0xa855f7, 1.0), VNHexColor(0xfb7185, 1.0)];
+            t.borderConic = YES; t.spin = 6.4;
+            t.innerColors = @[VNHexColor(0x36122e, 0.90), VNHexColor(0x140b22, 0.95), VNHexColor(0x301418, 0.92)];
+            t.innerLocs = @[@0.0, @0.62, @1.0];
+            t.accent = VNHexColor(0xffb49a, 1.0);
+            t.switchA = VNHexColor(0xfb7185, 1.0); t.switchB = VNHexColor(0xf59e0b, 1.0);
+            t.glow = VNHexColor(0xfb923c, 0.60);
+            t.rowBg = VNHexColor(0xfb7185, 0.10); t.rowBorder = VNHexColor(0xfdba74, 0.20);
+            t.swatch = @[VNHexColor(0xfbbf24, 1.0), VNHexColor(0xfb7185, 1.0), VNHexColor(0xa855f7, 1.0)];
+            t.fx = VNFxSunset; t.burst = VNBurstDust;
+            t.burstColors = @[VNHexColor(0xfde68a, 1.0), VNHexColor(0xfb923c, 1.0), VNHexColor(0xfb7185, 1.0), VNHexColor(0xc084fc, 1.0)];
+            t.flipIn = NO;
+            [a addObject:t];
+        }
+
+        themes = [a copy];
+    });
+    return themes;
+}
+
+static NSInteger VNThemeIndexOfKey(NSString *key) {
+    NSArray *ts = VNThemes();
+    for (NSInteger i = 0; i < (NSInteger)ts.count; i++) {
+        if ([((VNTheme *)ts[i]).key isEqualToString:key]) return i;
+    }
+    return VN_POPUP_THEME_DEFAULT_INDEX;
+}
+
+#pragma mark - 3-b) 다크 글라스 부품 (스와치 점 · 글로우 스위치 · 테마 칸 · 알약 버튼 · 설정 행)
+
+@interface VNSwatchDotView : UIView
+- (void)setColors:(NSArray *)colors conic:(BOOL)conic;
+@end
+
+@implementation VNSwatchDotView {
+    CAGradientLayer *_grad;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        _grad = VNNewGradientLayer();
+        _grad.masksToBounds = YES;
+        [self.layer addSublayer:_grad];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _grad.frame = self.bounds;
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    _grad.cornerRadius = (w < h ? w : h) / 2.0;
+}
+- (void)setColors:(NSArray *)colors conic:(BOOL)conic {
+    if (!colors.count) return;
+    NSMutableArray *cg = [NSMutableArray arrayWithCapacity:colors.count + 1];
+    for (UIColor *c in colors) {
+        [cg addObject:(__bridge id)c.CGColor];
+    }
+    if (conic) {
+        [cg addObject:(__bridge id)((UIColor *)colors.firstObject).CGColor];
+    }
+    _grad.type = conic ? VNGradConic() : VNGradAxial();
+    _grad.colors = cg;
+    _grad.locations = nil;
+    if (conic) {
+        _grad.startPoint = CGPointMake(0.5, 0.5);
+        _grad.endPoint = CGPointMake(1.0, 0.5);
+    } else {
+        _grad.startPoint = CGPointMake(0.0, 0.0);
+        _grad.endPoint = CGPointMake(1.0, 1.0);
+    }
+}
+@end
+
+@interface VNGlassSwitch : UIControl
+@property (nonatomic, assign, getter=isOn) BOOL on;
+- (void)setOn:(BOOL)on animated:(BOOL)animated;
+- (void)setOnColorA:(UIColor *)a colorB:(UIColor *)b glow:(UIColor *)glow;
+@end
+
+@implementation VNGlassSwitch {
+    CAGradientLayer *_track;
+    UIView *_knob;
+    UIColor *_colA, *_colB, *_glowCol;
+    BOOL _on;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:CGRectMake(0.0, 0.0, 48.0, 28.0)];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        _colA = VNHexColor(0x6366f1, 1.0);
+        _colB = VNHexColor(0x38bdf8, 1.0);
+        _glowCol = VNHexColor(0x6366f1, 1.0);
+        _track = VNNewGradientLayer();
+        _track.cornerRadius = 14.0;
+        _track.masksToBounds = YES;
+        _track.startPoint = CGPointMake(0.0, 0.0);
+        _track.endPoint = CGPointMake(1.0, 1.0);
+        [self.layer addSublayer:_track];
+        _knob = [[UIView alloc] initWithFrame:CGRectMake(3.0, 3.0, 22.0, 22.0)];
+        _knob.backgroundColor = [UIColor whiteColor];
+        _knob.layer.cornerRadius = 11.0;
+        _knob.layer.shadowColor = [UIColor blackColor].CGColor;
+        _knob.layer.shadowOpacity = 0.35;
+        _knob.layer.shadowRadius = 3.0;
+        _knob.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+        _knob.userInteractionEnabled = NO;
+        [self addSubview:_knob];
+        self.layer.shadowOffset = CGSizeMake(0.0, 0.0);
+        self.layer.shadowRadius = 7.0;
+        self.layer.shadowOpacity = 0.0;
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+        [self addTarget:self action:@selector(vnSwitchTapped) forControlEvents:UIControlEventTouchUpInside];
+        _on = YES;
+        [self refreshTrack];
+    }
+    return self;
+}
+- (CGSize)intrinsicContentSize { return CGSizeMake(48.0, 28.0); }
+- (CGRect)knobFrame {
+    return CGRectMake(_on ? 23.0 : 3.0, 3.0, 22.0, 22.0);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _track.frame = self.bounds;
+    _knob.frame = [self knobFrame];
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:14.0].CGPath;
+}
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return (point.x >= -10.0 && point.x <= self.bounds.size.width + 10.0 &&
+            point.y >= -8.0 && point.y <= self.bounds.size.height + 8.0);
+}
+- (void)refreshTrack {
+    if (_on) {
+        _track.colors = @[(__bridge id)_colA.CGColor, (__bridge id)_colB.CGColor];
+        _track.locations = nil;
+        self.layer.shadowColor = _glowCol.CGColor;
+        self.layer.shadowOpacity = 0.60;
+        self.accessibilityValue = @"켜짐";
+    } else {
+        UIColor *off = [UIColor colorWithWhite:1.0 alpha:0.18];
+        _track.colors = @[(__bridge id)off.CGColor, (__bridge id)off.CGColor];
+        _track.locations = nil;
+        self.layer.shadowOpacity = 0.0;
+        self.accessibilityValue = @"꺼짐";
+    }
+}
+- (void)setOn:(BOOL)on animated:(BOOL)animated {
+    if (_on == on) return;
+    _on = on;
+    if (animated) {
+        [UIView animateWithDuration:0.24 delay:0.0 usingSpringWithDamping:0.72 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+            self->_knob.frame = [self knobFrame];
+        } completion:nil];
+        [VNTxn() begin];
+        [VNTxn() setAnimationDuration:0.24];
+        [self refreshTrack];
+        [VNTxn() commit];
+    } else {
+        [VNTxn() begin];
+        [VNTxn() setDisableActions:YES];
+        [self refreshTrack];
+        [VNTxn() commit];
+        _knob.frame = [self knobFrame];
+    }
+}
+- (void)setOn:(BOOL)on { [self setOn:on animated:NO]; }
+- (void)vnSwitchTapped {
+    [self setOn:!_on animated:YES];
+    VNLightHaptic();
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
+}
+- (void)setOnColorA:(UIColor *)a colorB:(UIColor *)b glow:(UIColor *)glow {
+    _colA = a; _colB = b; _glowCol = glow;
+    [self refreshTrack];
+}
+@end
+
+@interface VNThemeCell : UIControl
+@property (nonatomic, strong) VNSwatchDotView *dot;
+@property (nonatomic, strong) UILabel *nameLabel;
+- (instancetype)initWithTheme:(VNTheme *)theme;
+- (void)setActive:(BOOL)active;
+@end
+
+@implementation VNThemeCell
+- (instancetype)initWithTheme:(VNTheme *)theme {
+    self = [super initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.layer.cornerRadius = 12.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+        self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+        _dot = [[VNSwatchDotView alloc] initWithFrame:CGRectMake(0.0, 0.0, 14.0, 14.0)];
+        _dot.translatesAutoresizingMaskIntoConstraints = NO;
+        [_dot setColors:theme.swatch conic:theme.swatchConic];
+        _nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+        _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _nameLabel.text = theme.shortName;
+        _nameLabel.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
+        _nameLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.78];
+        _nameLabel.textAlignment = NSTextAlignmentCenter;
+        _nameLabel.userInteractionEnabled = NO;
+        UIStackView *v = [[UIStackView alloc] initWithArrangedSubviews:@[_dot, _nameLabel]];
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        v.axis = UILayoutConstraintAxisVertical;
+        v.alignment = UIStackViewAlignmentCenter;
+        v.spacing = 4.0;
+        v.userInteractionEnabled = NO;
+        [self addSubview:v];
+        [NSLayoutConstraint activateConstraints:@[
+            [_dot.widthAnchor constraintEqualToConstant:14.0],
+            [_dot.heightAnchor constraintEqualToConstant:14.0],
+            [v.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [v.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [self.heightAnchor constraintEqualToConstant:44.0],
+        ]];
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+        self.accessibilityLabel = theme.fullName;
+    }
+    return self;
+}
+- (void)setActive:(BOOL)active {
+    self.layer.borderColor = (active ? [UIColor colorWithWhite:1.0 alpha:0.75] : [UIColor colorWithWhite:1.0 alpha:0.08]).CGColor;
+    self.backgroundColor = active ? [UIColor colorWithWhite:1.0 alpha:0.18] : [UIColor colorWithWhite:1.0 alpha:0.05];
+    self.nameLabel.textColor = active ? [UIColor whiteColor] : [UIColor colorWithWhite:1.0 alpha:0.78];
+    self.accessibilityValue = active ? @"선택됨" : @"";
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.75 : 1.0;
+}
+@end
+
+@interface VNPillControl : UIControl
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic, strong) VNSwatchDotView *dot;
+- (instancetype)initWithTitle:(NSString *)title showsDot:(BOOL)showsDot;
+- (void)setOpenStyle:(BOOL)open;
+@end
+
+@implementation VNPillControl {
+    BOOL _showsDot;
+}
+- (instancetype)initWithTitle:(NSString *)title showsDot:(BOOL)showsDot {
+    self = [super initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        _showsDot = showsDot;
+        self.layer.cornerRadius = 16.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.11];
+        _label = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+        _label.text = title;
+        _label.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+        _label.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+        _label.userInteractionEnabled = NO;
+        [self addSubview:_label];
+        if (showsDot) {
+            _dot = [[VNSwatchDotView alloc] initWithFrame:CGRectMake(0.0, 0.0, 10.0, 10.0)];
+            [self addSubview:_dot];
+        }
+        self.accessibilityLabel = @"테마 선택";
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    return self;
+}
+- (CGSize)intrinsicContentSize {
+    CGSize ts = [_label sizeThatFits:CGSizeMake(400.0, 20.0)];
+    CGFloat w = 9.0 + (_showsDot ? 16.0 : 0.0) + ts.width + 11.0;
+    return CGSizeMake(ceil(w), 32.0);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat h = self.bounds.size.height;
+    CGFloat x = 9.0;
+    if (_showsDot && _dot) {
+        _dot.frame = CGRectMake(x, (h - 10.0) / 2.0, 10.0, 10.0);
+        x += 16.0;
+    }
+    CGSize ts = [_label sizeThatFits:CGSizeMake(400.0, h)];
+    _label.frame = CGRectMake(x, (h - ts.height) / 2.0, ts.width, ts.height);
+}
+- (void)setOpenStyle:(BOOL)open {
+    self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:open ? 0.24 : 0.11];
+    self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:open ? 0.45 : 0.22].CGColor;
+    self.accessibilityValue = open ? @"서랍 열림" : @"서랍 닫힘";
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.65 : 1.0;
+}
+@end
+
+@interface VNSettingRowView : UIView
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) VNGlassSwitch *sw;
+@end
+
+@implementation VNSettingRowView
+- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail hasSwitch:(BOOL)hasSwitch {
+    self = [super initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.layer.cornerRadius = 16.0;
+        self.layer.borderWidth = 1.0;
+        self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _titleLabel.text = title;
+        _titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightBold];
+        _titleLabel.textColor = [UIColor whiteColor];
+        _titleLabel.numberOfLines = 0;
+        _detailLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+        _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _detailLabel.text = detail;
+        _detailLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+        _detailLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+        _detailLabel.numberOfLines = 0;
+        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
+        text.translatesAutoresizingMaskIntoConstraints = NO;
+        text.axis = UILayoutConstraintAxisVertical;
+        text.alignment = UIStackViewAlignmentFill;
+        text.spacing = 2.0;
+        [self addSubview:text];
+        NSMutableArray *cs = [NSMutableArray array];
+        [cs addObject:[text.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12.0]];
+        [cs addObject:[text.topAnchor constraintEqualToAnchor:self.topAnchor constant:10.0]];
+        [cs addObject:[text.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10.0]];
+        if (hasSwitch) {
+            _sw = [[VNGlassSwitch alloc] initWithFrame:CGRectMake(0.0, 0.0, 48.0, 28.0)];
+            _sw.translatesAutoresizingMaskIntoConstraints = NO;
+            [self addSubview:_sw];
+            [cs addObject:[_sw.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12.0]];
+            [cs addObject:[_sw.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]];
+            [cs addObject:[text.trailingAnchor constraintEqualToAnchor:_sw.leadingAnchor constant:-10.0]];
+        } else {
+            [cs addObject:[text.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12.0]];
+        }
+        [cs addObject:[self.heightAnchor constraintGreaterThanOrEqualToConstant:52.0]];
+        [NSLayoutConstraint activateConstraints:cs];
+    }
+    return self;
+}
+@end
+
+#pragma mark - 3-c) 설정 뷰컨트롤러 (다크 글라스 팝업)
+
+@interface VNSettingsViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *cardShadowView;          // 젤리 팝 애니메이션 대상
 @property (nonatomic, strong) UIVisualEffectView *blurView;    // 배경 블러
+- (BOOL)wantsFlipEntrance;
 @end
 
 @implementation VNSettingsViewController {
-    UIView *_cardView;
+    UIView *_shellView;
+    UIView *_innerView;
+    CAGradientLayer *_borderLayer;
+    CAGradientLayer *_innerBgLayer;
+
+    UIView *_fxHost;
+    NSMutableArray *_starLayers;
+    CAReplicatorLayer *_scanReplicator;
+    CALayer *_scanLine;
+    CAGradientLayer *_scanBand;
+    NSMutableArray *_blobLayers;
+    CAGradientLayer *_chromeLayer;
+
+    UIView *_sheenHost;
+    CAGradientLayer *_sheenLayer;
+
+    UIView *_holoHost;
+    CAGradientLayer *_holoGlareLayer;
+    CGFloat _glareX;
+    CGFloat _glareY;
+
+    UIView *_ambientHost;
+    CAGradientLayer *_ambientLayer;
+
+    UIView *_burstHost;
+    NSInteger _burstToken;
+
     UIView *_headerView;
+    UIView *_brandDot;
+    UILabel *_brandLabel;
+    UILabel *_titleLabel;
+    UILabel *_subLabel;
+    VNPillControl *_headThemeBtn;
+    VNSwatchDotView *_headSwatch;
+    UIButton *_closeButton;
+
+    UIView *_drawerHost;
+    NSLayoutConstraint *_drawerHeight;
+    NSMutableArray *_drawerCells;
+    BOOL _drawerOpen;
+
+    UIScrollView *_scrollView;
+    UIStackView *_stack;
+    NSMutableArray *_rows;
+    NSMutableArray *_switches;
+
+    UIView *_footerView;
+    UIView *_cycleBox;
+    UIButton *_cyclePrevBtn;
+    UIButton *_cycleNextBtn;
+    UIButton *_cycleNameBtn;
+    NSLayoutConstraint *_cycleNameWidth;
+
+    UIPanGestureRecognizer *_tiltPan;
+    NSInteger _themeIndex;
+    BOOL _didOpenBurst;
+    CGSize _lastFxSize;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.title = @"Undo";
     self.view.backgroundColor = [UIColor clearColor];
     self.view.opaque = NO;
 
-    // 배경 블러 — 전환 시작 시 alpha 0 → 1 로 부드럽게 페이드 인
-    UIBlurEffect *blurEffect = nil;
-    if (@available(iOS 13.0, *)) {
-        blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
-    } else {
-        blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
-    }
+    // 저장된 테마 불러오기 (클론 번들별 NSUserDefaults · 기본: space 스페이스 워프)
+    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kKeyPopupTheme];
+    _themeIndex = saved.length ? VNThemeIndexOfKey(saved) : VN_POPUP_THEME_DEFAULT_INDEX;
+
+    _rows = [NSMutableArray array];
+    _switches = [NSMutableArray array];
+    _drawerCells = [NSMutableArray array];
+    _glareX = 0.5;
+    _glareY = 0.4;
+    _lastFxSize = CGSizeMake(0.0, 0.0);
+
+    // 배경: 어두운 두꺼운 재질 블러 + 살짝 딤
+    UIBlurEffect *blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark];
     self.blurView = [[UIVisualEffectView alloc] initWithEffect:blurEffect];
     self.blurView.translatesAutoresizingMaskIntoConstraints = NO;
     self.blurView.alpha = 0.0;
     self.blurView.userInteractionEnabled = YES;
+    self.blurView.contentView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
     [self.view addSubview:self.blurView];
     [NSLayoutConstraint activateConstraints:@[
         [self.blurView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
@@ -4262,56 +5095,421 @@ static void VNHookChatList(void) {
     bgTap.cancelsTouchesInView = NO;
     [self.blurView addGestureRecognizer:bgTap];
 
-    // 그림자 래퍼 + 카드
+    // 카드 뒤 앰비언트 글로우 (테마색)
+    _ambientHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _ambientHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _ambientHost.userInteractionEnabled = NO;
+    _ambientHost.backgroundColor = [UIColor clearColor];
+    [self.view addSubview:_ambientHost];
+    _ambientLayer = VNNewGradientLayer();
+    _ambientLayer.type = VNGradRadial();
+    _ambientLayer.startPoint = CGPointMake(0.5, 0.5);
+    _ambientLayer.endPoint = CGPointMake(1.0, 1.0);
+    _ambientLayer.locations = @[@0.0, @0.5, @1.0];
+    [_ambientHost.layer addSublayer:_ambientLayer];
+
+    // 그림자 래퍼 + 카드 (젤리 팝 애니메이션 대상 = cardShadowView)
     self.cardShadowView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     self.cardShadowView.translatesAutoresizingMaskIntoConstraints = NO;
     self.cardShadowView.backgroundColor = [UIColor clearColor];
     self.cardShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.cardShadowView.layer.shadowOpacity = 0.28;
-    self.cardShadowView.layer.shadowRadius = 26.0;
-    self.cardShadowView.layer.shadowOffset = CGSizeMake(0.0, 12.0);
+    self.cardShadowView.layer.shadowOpacity = 0.55;
+    self.cardShadowView.layer.shadowRadius = 28.0;
+    self.cardShadowView.layer.shadowOffset = CGSizeMake(0.0, 14.0);
     [self.view addSubview:self.cardShadowView];
 
-    _cardView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    _cardView.translatesAutoresizingMaskIntoConstraints = NO;
-    _cardView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _cardView.layer.cornerRadius = 24.0;
-    _cardView.layer.masksToBounds = YES;
-    [self.cardShadowView addSubview:_cardView];
+    [NSLayoutConstraint activateConstraints:@[
+        [_ambientHost.centerXAnchor constraintEqualToAnchor:self.cardShadowView.centerXAnchor],
+        [_ambientHost.centerYAnchor constraintEqualToAnchor:self.cardShadowView.centerYAnchor],
+        [_ambientHost.widthAnchor constraintEqualToConstant:420.0],
+        [_ambientHost.heightAnchor constraintEqualToConstant:420.0],
+    ]];
 
-    // 카드 헤더 (제목 · 완료)
+    _shellView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _shellView.translatesAutoresizingMaskIntoConstraints = NO;
+    _shellView.backgroundColor = [UIColor blackColor];
+    _shellView.layer.cornerRadius = 28.0;
+    _shellView.layer.masksToBounds = YES;
+    [self.cardShadowView addSubview:_shellView];
+
+    _borderLayer = VNNewGradientLayer();
+    _borderLayer.type = VNGradAxial();
+    [_shellView.layer addSublayer:_borderLayer];
+
+    _innerView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _innerView.translatesAutoresizingMaskIntoConstraints = NO;
+    _innerView.backgroundColor = [UIColor clearColor];
+    _innerView.opaque = NO;
+    _innerView.layer.cornerRadius = 26.0;
+    _innerView.layer.masksToBounds = YES;
+    [_shellView addSubview:_innerView];
+
+    _innerBgLayer = VNNewGradientLayer();
+    _innerBgLayer.type = VNGradAxial();
+    [_innerView.layer addSublayer:_innerBgLayer];
+
+    _fxHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _fxHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _fxHost.backgroundColor = [UIColor clearColor];
+    _fxHost.userInteractionEnabled = NO;
+    _fxHost.clipsToBounds = YES;
+    [_innerView addSubview:_fxHost];
+
+    _sheenHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _sheenHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _sheenHost.backgroundColor = [UIColor clearColor];
+    _sheenHost.userInteractionEnabled = NO;
+    _sheenHost.clipsToBounds = YES;
+    [_innerView addSubview:_sheenHost];
+    _sheenLayer = VNNewGradientLayer();
+    _sheenLayer.type = VNGradAxial();
+    _sheenLayer.startPoint = CGPointMake(0.0, 0.5);
+    _sheenLayer.endPoint = CGPointMake(1.0, 0.5);
+    _sheenLayer.colors = @[(__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                           (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.22].CGColor,
+                           (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    _sheenLayer.locations = @[@0.0, @0.5, @1.0];
+    [_sheenHost.layer addSublayer:_sheenLayer];
+
+    _holoHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _holoHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _holoHost.backgroundColor = [UIColor clearColor];
+    _holoHost.userInteractionEnabled = NO;
+    _holoHost.clipsToBounds = YES;
+    _holoHost.hidden = YES;
+    [_innerView addSubview:_holoHost];
+    _holoGlareLayer = VNNewGradientLayer();
+    _holoGlareLayer.type = VNGradRadial();
+    _holoGlareLayer.colors = @[(__bridge id)[UIColor colorWithWhite:1.0 alpha:0.45].CGColor,
+                               (__bridge id)VNHexColor(0x82dcff, 0.18).CGColor,
+                               (__bridge id)VNHexColor(0xff78dc, 0.14).CGColor,
+                               (__bridge id)[UIColor clearColor].CGColor];
+    _holoGlareLayer.locations = @[@0.0, @0.28, @0.52, @0.72];
+    [_holoHost.layer addSublayer:_holoGlareLayer];
+
+    NSMutableArray *pins = [NSMutableArray array];
+    for (UIView *v in @[_fxHost, _sheenHost, _holoHost]) {
+        [pins addObject:[v.topAnchor constraintEqualToAnchor:_innerView.topAnchor]];
+        [pins addObject:[v.leadingAnchor constraintEqualToAnchor:_innerView.leadingAnchor]];
+        [pins addObject:[v.trailingAnchor constraintEqualToAnchor:_innerView.trailingAnchor]];
+        [pins addObject:[v.bottomAnchor constraintEqualToAnchor:_innerView.bottomAnchor]];
+    }
+    [NSLayoutConstraint activateConstraints:pins];
+
+    // ── 헤더: U · Undo 1.2 · 테마/× 버튼
     _headerView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     _headerView.translatesAutoresizingMaskIntoConstraints = NO;
-    _headerView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    [_cardView addSubview:_headerView];
+    _headerView.backgroundColor = [UIColor clearColor];
+    [_innerView addSubview:_headerView];
 
-    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLabel.text = @"Undo";
-    titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
-    titleLabel.textColor = [UIColor labelColor];
-    [_headerView addSubview:titleLabel];
+    _brandDot = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _brandDot.translatesAutoresizingMaskIntoConstraints = NO;
+    _brandDot.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    _brandDot.layer.cornerRadius = 12.0;
+    _brandDot.layer.borderWidth = 1.0;
+    _brandDot.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    [_headerView addSubview:_brandDot];
 
-    UIButton *doneButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    doneButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [doneButton setTitle:@"완료" forState:UIControlStateNormal];
-    doneButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-    [doneButton addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
-    [_headerView addSubview:doneButton];
+    _brandLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _brandLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _brandLabel.text = @"U";
+    _brandLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightHeavy];
+    _brandLabel.textColor = [UIColor whiteColor];
+    _brandLabel.textAlignment = NSTextAlignmentCenter;
+    [_brandDot addSubview:_brandLabel];
 
-    UIView *separator = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    separator.translatesAutoresizingMaskIntoConstraints = NO;
-    separator.backgroundColor = [UIColor separatorColor];
-    [_cardView addSubview:separator];
+    _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.text = @"Undo 1.2";
+    _titleLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightHeavy];
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.layer.shadowOpacity = 0.55;
+    _titleLabel.layer.shadowRadius = 6.0;
+    _titleLabel.layer.shadowOffset = CGSizeMake(0.0, 0.0);
+    _titleLabel.layer.masksToBounds = NO;
 
-    self.table = [[UITableView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0) style:UITableViewStyleInsetGrouped];
-    self.table.translatesAutoresizingMaskIntoConstraints = NO;
-    self.table.dataSource = self;
-    self.table.delegate = self;
-    self.table.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.table.alwaysBounceVertical = YES;
-    [_cardView addSubview:self.table];
+    _subLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _subLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _subLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    _subLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    _subLabel.numberOfLines = 1;
+    _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
+    UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _subLabel]];
+    textStack.translatesAutoresizingMaskIntoConstraints = NO;
+    textStack.axis = UILayoutConstraintAxisVertical;
+    textStack.alignment = UIStackViewAlignmentLeading;
+    textStack.spacing = 1.0;
+    [_headerView addSubview:textStack];
+
+    _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _closeButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _closeButton.layer.cornerRadius = 16.0;
+    _closeButton.layer.borderWidth = 1.0;
+    _closeButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
+    _closeButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    [_closeButton setTitle:@"×" forState:UIControlStateNormal];
+    [_closeButton setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.82] forState:UIControlStateNormal];
+    _closeButton.titleLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightMedium];
+    _closeButton.accessibilityLabel = @"닫기";
+    [_closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_headerView addSubview:_closeButton];
+
+    _headThemeBtn = [[VNPillControl alloc] initWithTitle:@"테마" showsDot:YES];
+    _headSwatch = _headThemeBtn.dot;
+    [_headThemeBtn addTarget:self action:@selector(headThemeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_headerView addSubview:_headThemeBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_headerView.topAnchor constraintEqualToAnchor:_innerView.topAnchor constant:16.0],
+        [_headerView.leadingAnchor constraintEqualToAnchor:_innerView.leadingAnchor constant:18.0],
+        [_headerView.trailingAnchor constraintEqualToAnchor:_innerView.trailingAnchor constant:-18.0],
+        [_headerView.heightAnchor constraintEqualToConstant:44.0],
+
+        [_brandDot.leadingAnchor constraintEqualToAnchor:_headerView.leadingAnchor],
+        [_brandDot.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+        [_brandDot.widthAnchor constraintEqualToConstant:34.0],
+        [_brandDot.heightAnchor constraintEqualToConstant:34.0],
+        [_brandLabel.centerXAnchor constraintEqualToAnchor:_brandDot.centerXAnchor],
+        [_brandLabel.centerYAnchor constraintEqualToAnchor:_brandDot.centerYAnchor],
+
+        [textStack.leadingAnchor constraintEqualToAnchor:_brandDot.trailingAnchor constant:10.0],
+        [textStack.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+        [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:_headThemeBtn.leadingAnchor constant:-6.0],
+
+        [_closeButton.trailingAnchor constraintEqualToAnchor:_headerView.trailingAnchor],
+        [_closeButton.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+        [_closeButton.widthAnchor constraintEqualToConstant:32.0],
+        [_closeButton.heightAnchor constraintEqualToConstant:32.0],
+
+        [_headThemeBtn.trailingAnchor constraintEqualToAnchor:_closeButton.leadingAnchor constant:-7.0],
+        [_headThemeBtn.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
+        [_headThemeBtn.heightAnchor constraintEqualToConstant:32.0],
+    ]];
+
+    // ── 테마 서랍 (헤더 아래 접히는 5열×2행 스와치 그리드)
+    _drawerHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _drawerHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _drawerHost.backgroundColor = [UIColor clearColor];
+    _drawerHost.clipsToBounds = YES;
+    _drawerHost.alpha = 0.0;
+    [_innerView addSubview:_drawerHost];
+    _drawerHeight = [_drawerHost.heightAnchor constraintEqualToConstant:0.0];
+
+    UIView *grid = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    grid.translatesAutoresizingMaskIntoConstraints = NO;
+    grid.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.34];
+    grid.layer.cornerRadius = 16.0;
+    grid.layer.borderWidth = 1.0;
+    grid.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    [_drawerHost addSubview:grid];
+
+    NSArray *themes = VNThemes();
+    UIStackView *rowA = [[UIStackView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    rowA.translatesAutoresizingMaskIntoConstraints = NO;
+    rowA.axis = UILayoutConstraintAxisHorizontal;
+    rowA.distribution = UIStackViewDistributionFillEqually;
+    rowA.alignment = UIStackViewAlignmentFill;
+    rowA.spacing = 6.0;
+    UIStackView *rowB = [[UIStackView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    rowB.translatesAutoresizingMaskIntoConstraints = NO;
+    rowB.axis = UILayoutConstraintAxisHorizontal;
+    rowB.distribution = UIStackViewDistributionFillEqually;
+    rowB.alignment = UIStackViewAlignmentFill;
+    rowB.spacing = 6.0;
+    for (NSInteger i = 0; i < (NSInteger)themes.count; i++) {
+        VNTheme *t = themes[i];
+        VNThemeCell *cell = [[VNThemeCell alloc] initWithTheme:t];
+        cell.tag = i;
+        [cell addTarget:self action:@selector(themeCellTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [_drawerCells addObject:cell];
+        if (i < 5) [rowA addArrangedSubview:cell];
+        else [rowB addArrangedSubview:cell];
+    }
+    UIStackView *gridStack = [[UIStackView alloc] initWithArrangedSubviews:@[rowA, rowB]];
+    gridStack.translatesAutoresizingMaskIntoConstraints = NO;
+    gridStack.axis = UILayoutConstraintAxisVertical;
+    gridStack.alignment = UIStackViewAlignmentFill;
+    gridStack.distribution = UIStackViewDistributionFillEqually;
+    gridStack.spacing = 6.0;
+    [grid addSubview:gridStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        _drawerHeight,
+        [_drawerHost.topAnchor constraintEqualToAnchor:_headerView.bottomAnchor constant:2.0],
+        [_drawerHost.leadingAnchor constraintEqualToAnchor:_innerView.leadingAnchor constant:18.0],
+        [_drawerHost.trailingAnchor constraintEqualToAnchor:_innerView.trailingAnchor constant:-18.0],
+
+        [grid.topAnchor constraintEqualToAnchor:_drawerHost.topAnchor constant:4.0],
+        [grid.leadingAnchor constraintEqualToAnchor:_drawerHost.leadingAnchor],
+        [grid.trailingAnchor constraintEqualToAnchor:_drawerHost.trailingAnchor],
+        [grid.heightAnchor constraintEqualToConstant:110.0],
+
+        [gridStack.topAnchor constraintEqualToAnchor:grid.topAnchor constant:8.0],
+        [gridStack.leadingAnchor constraintEqualToAnchor:grid.leadingAnchor constant:8.0],
+        [gridStack.trailingAnchor constraintEqualToAnchor:grid.trailingAnchor constant:-8.0],
+        [gridStack.bottomAnchor constraintEqualToAnchor:grid.bottomAnchor constant:-8.0],
+    ]];
+
+    // ── 스크롤 설정 목록 (기존 토글·안내 행 전부 유지)
+    _scrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    _scrollView.backgroundColor = [UIColor clearColor];
+    _scrollView.showsVerticalScrollIndicator = YES;
+    _scrollView.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    _scrollView.alwaysBounceVertical = YES;
+    _scrollView.delaysContentTouches = NO;
+    _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [_innerView addSubview:_scrollView];
+
+    _stack = [[UIStackView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _stack.translatesAutoresizingMaskIntoConstraints = NO;
+    _stack.axis = UILayoutConstraintAxisVertical;
+    _stack.alignment = UIStackViewAlignmentFill;
+    _stack.spacing = 8.0;
+    [_scrollView addSubview:_stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_scrollView.topAnchor constraintEqualToAnchor:_drawerHost.bottomAnchor constant:2.0],
+        [_scrollView.leadingAnchor constraintEqualToAnchor:_innerView.leadingAnchor constant:18.0],
+        [_scrollView.trailingAnchor constraintEqualToAnchor:_innerView.trailingAnchor constant:-18.0],
+        [_stack.topAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.topAnchor constant:2.0],
+        [_stack.leadingAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.leadingAnchor],
+        [_stack.trailingAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.trailingAnchor],
+        [_stack.bottomAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.bottomAnchor constant:-8.0],
+        [_stack.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor],
+    ]];
+
+    // 보호
+    UIView *h0 = [self sectionHeader:@"보호"];
+    [_stack addArrangedSubview:h0];
+    [self addSwitchRowTitle:@"광고 숨김"
+                     detail:@"채팅목록·친구피드 광고를 불러오지 않습니다"
+                         on:VNBool(kKeyAdsHidden, YES)
+                        tag:100
+                     action:@selector(adsChanged:)];
+    [self addSwitchRowTitle:@"삭제된 메시지 보기"
+                     detail:@"상대가 삭제한 텍스트·사진·동영상을 원문 그대로 표시"
+                         on:VNBool(kKeyProjection, YES)
+                        tag:101
+                     action:@selector(projectionChanged:)];
+    [self addSwitchRowTitle:@"삭제된 메시지 [삭제됨] 표시"
+                     detail:@"상대가 삭제한 텍스트 메시지 앞에 [삭제됨] 표시 (일반채팅은 복호화 후 적용)"
+                         on:VNBool(kKeyBadge, YES)
+                        tag:102
+                     action:@selector(badgeChanged:)];
+    UIView *f0 = [self sectionFooter:@"광고 숨김과 삭제 메시지 표시 설정은 앱을 완전히 종료했다가 다시 켜야 적용됩니다."];
+    [_stack addArrangedSubview:f0];
+    [_stack setCustomSpacing:12.0 afterView:f0];
+
+    // 제스처
+    UIView *h1 = [self sectionHeader:@"제스처"];
+    [_stack addArrangedSubview:h1];
+    [self addSwitchRowTitle:@"흔들어서 메뉴 열기"
+                     detail:@"기기를 흔들면 이 화면이 열립니다"
+                         on:VNBool(kKeyShakeMenu, YES)
+                        tag:103
+                     action:@selector(shakeChanged:)];
+    [self addSwitchRowTitle:@"진동 피드백"
+                     detail:@"흔들었을 때 짧게 진동"
+                         on:VNBool(kKeyHaptics, YES)
+                        tag:104
+                     action:@selector(hapticsChanged:)];
+    [self addInfoRowTitle:@"상단 길게 누르기 · 세 손가락 두 번 탭"
+                   detail:@"화면 상단(110pt)을 0.6초 길게 누르거나 세 손가락을 두 번 탭하면 열립니다"];
+    UIView *f1 = [self sectionFooter:@"카카오톡 화면 아무 곳에서나 기기를 흔들면 이 메뉴가 열립니다. 상단 길게 누르기·세 손가락 두 번 탭은 흔들기 설정을 꺼도 사용할 수 있습니다."];
+    [_stack addArrangedSubview:f1];
+    [_stack setCustomSpacing:12.0 afterView:f1];
+
+    // 정보
+    UIView *h2 = [self sectionHeader:@"정보"];
+    [_stack addArrangedSubview:h2];
+    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2 (Fast)"];
+    [self addInfoRowTitle:@"적용 중인 패치" detail:@"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치"];
+
+    // ── 푸터: Fast · v26.11.2 | ‹ 테마명 › 순환 스위처
+    _footerView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _footerView.translatesAutoresizingMaskIntoConstraints = NO;
+    _footerView.backgroundColor = [UIColor clearColor];
+    [_innerView addSubview:_footerView];
+
+    UILabel *fastLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    fastLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    fastLabel.text = @"Fast · v26.11.2";
+    fastLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    fastLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.58];
+    [_footerView addSubview:fastLabel];
+
+    _cycleBox = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _cycleBox.translatesAutoresizingMaskIntoConstraints = NO;
+    _cycleBox.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    _cycleBox.layer.cornerRadius = 14.0;
+    _cycleBox.layer.borderWidth = 1.0;
+    _cycleBox.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    [_footerView addSubview:_cycleBox];
+
+    _cyclePrevBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    _cyclePrevBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_cyclePrevBtn setTitle:@"‹" forState:UIControlStateNormal];
+    [_cyclePrevBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.88] forState:UIControlStateNormal];
+    _cyclePrevBtn.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightMedium];
+    _cyclePrevBtn.accessibilityLabel = @"이전 테마";
+    [_cyclePrevBtn addTarget:self action:@selector(prevTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    _cycleNameBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    _cycleNameBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_cycleNameBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.92] forState:UIControlStateNormal];
+    _cycleNameBtn.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    _cycleNameBtn.accessibilityLabel = @"테마 바꾸기";
+    [_cycleNameBtn addTarget:self action:@selector(nameTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    _cycleNextBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    _cycleNextBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [_cycleNextBtn setTitle:@"›" forState:UIControlStateNormal];
+    [_cycleNextBtn setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.88] forState:UIControlStateNormal];
+    _cycleNextBtn.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightMedium];
+    _cycleNextBtn.accessibilityLabel = @"다음 테마";
+    [_cycleNextBtn addTarget:self action:@selector(nextTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *cycleStack = [[UIStackView alloc] initWithArrangedSubviews:@[_cyclePrevBtn, _cycleNameBtn, _cycleNextBtn]];
+    cycleStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cycleStack.axis = UILayoutConstraintAxisHorizontal;
+    cycleStack.alignment = UIStackViewAlignmentCenter;
+    cycleStack.spacing = 0.0;
+    [_cycleBox addSubview:cycleStack];
+
+    _cycleNameWidth = [_cycleNameBtn.widthAnchor constraintEqualToConstant:56.0];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_footerView.leadingAnchor constraintEqualToAnchor:_innerView.leadingAnchor constant:18.0],
+        [_footerView.trailingAnchor constraintEqualToAnchor:_innerView.trailingAnchor constant:-18.0],
+        [_footerView.bottomAnchor constraintEqualToAnchor:_innerView.bottomAnchor constant:-12.0],
+        [_footerView.heightAnchor constraintEqualToConstant:28.0],
+
+        [_scrollView.bottomAnchor constraintEqualToAnchor:_footerView.topAnchor constant:-6.0],
+
+        [fastLabel.leadingAnchor constraintEqualToAnchor:_footerView.leadingAnchor constant:2.0],
+        [fastLabel.centerYAnchor constraintEqualToAnchor:_footerView.centerYAnchor],
+
+        [_cycleBox.trailingAnchor constraintEqualToAnchor:_footerView.trailingAnchor],
+        [_cycleBox.centerYAnchor constraintEqualToAnchor:_footerView.centerYAnchor],
+        [_cycleBox.heightAnchor constraintEqualToConstant:28.0],
+
+        [cycleStack.leadingAnchor constraintEqualToAnchor:_cycleBox.leadingAnchor constant:3.0],
+        [cycleStack.trailingAnchor constraintEqualToAnchor:_cycleBox.trailingAnchor constant:-3.0],
+        [cycleStack.topAnchor constraintEqualToAnchor:_cycleBox.topAnchor],
+        [cycleStack.bottomAnchor constraintEqualToAnchor:_cycleBox.bottomAnchor],
+
+        [_cyclePrevBtn.widthAnchor constraintEqualToConstant:26.0],
+        [_cyclePrevBtn.heightAnchor constraintEqualToConstant:26.0],
+        [_cycleNextBtn.widthAnchor constraintEqualToConstant:26.0],
+        [_cycleNextBtn.heightAnchor constraintEqualToConstant:26.0],
+        [_cycleNameBtn.heightAnchor constraintEqualToConstant:26.0],
+        _cycleNameWidth,
+    ]];
+
+    // ── 카드 크기·위치 제약 (기존 Undo 1.1 과 동일: 폭 350 · 높이 660 · 화면 여백)
     NSLayoutConstraint *prefWidth =
         [NSLayoutConstraint constraintWithItem:self.cardShadowView attribute:NSLayoutAttributeWidth
                                      relatedBy:NSLayoutRelationEqual toItem:nil
@@ -4331,180 +5529,977 @@ static void VNHookChatList(void) {
         [self.cardShadowView.heightAnchor constraintLessThanOrEqualToAnchor:self.view.heightAnchor constant:-100.0],
         [self.cardShadowView.heightAnchor constraintGreaterThanOrEqualToConstant:300.0],
 
-        [_cardView.topAnchor constraintEqualToAnchor:self.cardShadowView.topAnchor],
-        [_cardView.leadingAnchor constraintEqualToAnchor:self.cardShadowView.leadingAnchor],
-        [_cardView.trailingAnchor constraintEqualToAnchor:self.cardShadowView.trailingAnchor],
-        [_cardView.bottomAnchor constraintEqualToAnchor:self.cardShadowView.bottomAnchor],
+        [_shellView.topAnchor constraintEqualToAnchor:self.cardShadowView.topAnchor],
+        [_shellView.leadingAnchor constraintEqualToAnchor:self.cardShadowView.leadingAnchor],
+        [_shellView.trailingAnchor constraintEqualToAnchor:self.cardShadowView.trailingAnchor],
+        [_shellView.bottomAnchor constraintEqualToAnchor:self.cardShadowView.bottomAnchor],
 
-        [_headerView.topAnchor constraintEqualToAnchor:_cardView.topAnchor],
-        [_headerView.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
-        [_headerView.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
-        [_headerView.heightAnchor constraintEqualToConstant:54.0],
-
-        [titleLabel.leadingAnchor constraintEqualToAnchor:_headerView.leadingAnchor constant:20.0],
-        [titleLabel.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
-        [doneButton.trailingAnchor constraintEqualToAnchor:_headerView.trailingAnchor constant:-16.0],
-        [doneButton.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
-
-        [separator.topAnchor constraintEqualToAnchor:_headerView.bottomAnchor],
-        [separator.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
-        [separator.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
-        [separator.heightAnchor constraintEqualToConstant:0.5],
-
-        [self.table.topAnchor constraintEqualToAnchor:separator.bottomAnchor],
-        [self.table.leadingAnchor constraintEqualToAnchor:_cardView.leadingAnchor],
-        [self.table.trailingAnchor constraintEqualToAnchor:_cardView.trailingAnchor],
-        [self.table.bottomAnchor constraintEqualToAnchor:_cardView.bottomAnchor],
+        [_innerView.topAnchor constraintEqualToAnchor:_shellView.topAnchor constant:2.0],
+        [_innerView.leadingAnchor constraintEqualToAnchor:_shellView.leadingAnchor constant:2.0],
+        [_innerView.trailingAnchor constraintEqualToAnchor:_shellView.trailingAnchor constant:-2.0],
+        [_innerView.bottomAnchor constraintEqualToAnchor:_shellView.bottomAnchor constant:-2.0],
     ]];
+
+    // 파티클 버스트 호스트 (카드 위, 터치 통과)
+    _burstHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    _burstHost.translatesAutoresizingMaskIntoConstraints = NO;
+    _burstHost.backgroundColor = [UIColor clearColor];
+    _burstHost.userInteractionEnabled = NO;
+    _burstHost.clipsToBounds = YES;
+    [self.view insertSubview:_burstHost aboveSubview:self.cardShadowView];
+    [NSLayoutConstraint activateConstraints:@[
+        [_burstHost.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_burstHost.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_burstHost.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_burstHost.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+
+    // holo 3D 기울이기 팬 (holo 테마에서만 활성)
+    _tiltPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleTiltPan:)];
+    _tiltPan.delegate = self;
+    _tiltPan.maximumNumberOfTouches = 1;
+    _tiltPan.cancelsTouchesInView = NO;
+    _tiltPan.delaysTouchesBegan = NO;
+    _tiltPan.delaysTouchesEnded = NO;
+    _tiltPan.enabled = NO;
+    [_innerView addGestureRecognizer:_tiltPan];
+
+    // 첫 테마 적용
+    [self applyThemeIndex:_themeIndex animated:NO burst:NO haptic:NO];
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     // 그림자 패스를 고정해 오프스크린 래스터화(흐림 원인) 없이 선명하게 그린다.
-    CGFloat radius = 24.0;
     self.cardShadowView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.cardShadowView.bounds cornerRadius:radius].CGPath;
+        [UIBezierPath bezierPathWithRoundedRect:self.cardShadowView.bounds cornerRadius:28.0].CGPath;
+    [self layoutStaticLayers];
+    [self layoutBorderLayer];
+    CGSize sz = _innerView.bounds.size;
+    if (sz.width != _lastFxSize.width || sz.height != _lastFxSize.height) {
+        _lastFxSize = sz;
+        [self layoutSheenLayer];
+        [self layoutFxLayers];
+        [self layoutHoloGlareLayer];
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_didOpenBurst) return;
+    _didOpenBurst = YES;
+    if ([self currentTheme].burst == VNBurstNone) return;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (!s || s.view.window == nil) return;
+        [s spawnBurstForTheme:[s currentTheme]];
+    });
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_borderLayer removeAllAnimations];
+    [_sheenLayer removeAllAnimations];
+    [_fxHost.layer removeAllAnimations];
+    _tiltPan.enabled = NO;
+}
+
+#pragma mark - 3-c-1) 테마 적용
+
+- (VNTheme *)currentTheme {
+    NSArray *ts = VNThemes();
+    NSInteger idx = _themeIndex;
+    if (idx < 0 || idx >= (NSInteger)ts.count) idx = VN_POPUP_THEME_DEFAULT_INDEX;
+    return ts[idx];
+}
+
+- (BOOL)wantsFlipEntrance {
+    return [self currentTheme].flipIn;
+}
+
+- (void)applyThemeIndex:(NSInteger)idx animated:(BOOL)animated burst:(BOOL)burst haptic:(BOOL)haptic {
+    NSArray *ts = VNThemes();
+    NSInteger n = (NSInteger)ts.count;
+    if (n <= 0) return;
+    idx = ((idx % n) + n) % n;
+    _themeIndex = idx;
+    VNTheme *t = ts[idx];
+    [[NSUserDefaults standardUserDefaults] setObject:t.key forKey:kKeyPopupTheme];
+
+    // 레이어 색·타입 (animated 면 0.25초 크로스페이드)
+    [VNTxn() begin];
+    [VNTxn() setAnimationDuration:animated ? 0.25 : 0.0];
+    [VNTxn() setDisableActions:!animated];
+    [self applyLayerTheme:t];
+    [VNTxn() commit];
+
+    // 뷰 색·텍스트
+    [UIView animateWithDuration:animated ? 0.22 : 0.0 delay:0.0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        [self applyViewTheme:t];
+    } completion:nil];
+
+    [self rebuildFxForTheme:t];
+    [self layoutStaticLayers];
+    [self layoutBorderLayer];
+    [self restartBorderAnimationsForTheme:t];
+    [self layoutFxLayers];
+    [self layoutSheenLayer];
+    [self layoutHoloGlareLayer];
+
+    if (haptic) VNLightHaptic();
+    if (animated) [self playThemePopForTheme:t];
+    if (burst && t.burst != VNBurstNone) {
+        __weak typeof(self) ws = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(ws) s = ws;
+            if (!s || s.view.window == nil) return;
+            [s spawnBurstForTheme:[s currentTheme]];
+        });
+    }
+}
+
+- (void)applyLayerTheme:(VNTheme *)t {
+    // 테두리 그라데이션
+    _borderLayer.type = t.borderConic ? VNGradConic() : VNGradAxial();
+    _borderLayer.colors = VNCGColors(t.borderColors);
+    _borderLayer.locations = nil;
+    if (t.borderConic) {
+        _borderLayer.startPoint = CGPointMake(0.5, 0.5);
+        _borderLayer.endPoint = CGPointMake(1.0, 0.5);
+    } else {
+        _borderLayer.startPoint = t.borderStart;
+        _borderLayer.endPoint = t.borderEnd;
+    }
+
+    // 카드 안쪽 배경 (반투명 — 테두리 색이 은은하게 비친다)
+    _innerBgLayer.type = t.innerRadial ? VNGradRadial() : VNGradAxial();
+    _innerBgLayer.colors = VNCGColors(t.innerColors);
+    _innerBgLayer.locations = t.innerLocs;
+    _innerBgLayer.startPoint = t.innerStart;
+    _innerBgLayer.endPoint = t.innerEnd;
+
+    // 카드 뒤 앰비언트 글로우
+    _ambientLayer.colors = @[(__bridge id)t.glow.CGColor,
+                             (__bridge id)[t.glow colorWithAlphaComponent:0.26].CGColor,
+                             (__bridge id)[UIColor clearColor].CGColor];
+
+    // 제목 글로우
+    _titleLabel.layer.shadowColor = t.accent.CGColor;
+
+    // 스위치 색
+    for (VNGlassSwitch *sw in _switches) {
+        [sw setOnColorA:t.switchA colorB:t.switchB glow:t.glow];
+    }
+
+    // holo 3D 기울이기 / 글레어
+    BOOL holo = [t.key isEqualToString:@"holo"];
+    _holoHost.hidden = !holo;
+    _tiltPan.enabled = holo;
+    if (!holo) {
+        [_shellView.layer removeAnimationForKey:@"vntiltback"];
+        [VNTxn() begin];
+        [VNTxn() setDisableActions:YES];
+        _shellView.layer.transform = VN3DIdentity();
+        [VNTxn() commit];
+        _glareX = 0.5;
+        _glareY = 0.4;
+    }
+}
+
+- (void)applyViewTheme:(VNTheme *)t {
+    _titleLabel.textColor = t.accent;
+    _subLabel.text = t.sub;
+    _brandLabel.textColor = t.accent;
+    _brandDot.layer.borderColor = [t.accent colorWithAlphaComponent:0.5].CGColor;
+    _brandDot.backgroundColor = [t.accent colorWithAlphaComponent:0.12];
+    [_headSwatch setColors:t.swatch conic:t.swatchConic];
+    _sheenLayer.opacity = (t.fx == VNFxScan) ? 0.5 : 1.0;
+    for (VNSettingRowView *row in _rows) {
+        row.backgroundColor = t.rowBg;
+        row.layer.borderColor = t.rowBorder.CGColor;
+    }
+    for (VNThemeCell *cell in _drawerCells) {
+        [cell setActive:(cell.tag == _themeIndex)];
+    }
+    [_cycleNameBtn setTitle:t.shortName forState:UIControlStateNormal];
+    UIFont *f = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    CGSize ts = [t.shortName sizeWithAttributes:@{NSFontAttributeName: f}];
+    _cycleNameWidth.constant = ceil(ts.width) + 10.0;
+}
+
+- (void)restartBorderAnimationsForTheme:(VNTheme *)t {
+    [_borderLayer removeAnimationForKey:@"vnspin"];
+    [_borderLayer removeAnimationForKey:@"vnpulse"];
+    _borderLayer.opacity = 1.0;
+    if (t.spin > 0.0) {
+        CABasicAnimation *sp = VNNewBasicAnimation(@"transform.rotation.z");
+        sp.fromValue = @(0.0);
+        sp.toValue = @((CGFloat)M_PI * 2.0);
+        sp.duration = t.spin;
+        sp.repeatCount = HUGE_VALF;
+        sp.timingFunction = VNCurveLinear();
+        [_borderLayer addAnimation:sp forKey:@"vnspin"];
+    }
+    if (t.borderPulse) {
+        CABasicAnimation *pu = VNNewBasicAnimation(@"opacity");
+        pu.fromValue = @(0.72);
+        pu.toValue = @(1.0);
+        pu.duration = 1.2;
+        pu.autoreverses = YES;
+        pu.repeatCount = HUGE_VALF;
+        pu.timingFunction = VNCurveEaseInOut();
+        [_borderLayer addAnimation:pu forKey:@"vnpulse"];
+    }
+}
+
+- (void)playThemePopForTheme:(VNTheme *)t {
+    if (!_shellView) return;
+    CATransform3D ident = VN3DIdentity();
+    CAKeyframeAnimation *kf = VNNewKeyframeAnimation(@"transform");
+    if (t.flipIn) {
+        CATransform3D f1 = VN3DIdentity();
+        f1 = VN3DRotate(f1, -6.0 * (CGFloat)M_PI / 180.0, 1.0, 0.0, 0.0);
+        f1 = VN3DRotate(f1, 5.0 * (CGFloat)M_PI / 180.0, 0.0, 1.0, 0.0);
+        f1 = VN3DScale(f1, 0.965, 0.965, 1.0);
+        kf.values = @[[NSValue valueWithCATransform3D:f1], [NSValue valueWithCATransform3D:ident]];
+        kf.keyTimes = @[@0.0, @1.0];
+        kf.duration = 0.42;
+        kf.timingFunction = VNNewTimingCurve(0.2f, 0.9f, 0.28f, 1.0f);
+    } else {
+        CATransform3D j1 = VN3DScale(ident, 1.045, 0.945, 1.0);
+        CATransform3D j2 = VN3DScale(ident, 0.98, 1.03, 1.0);
+        kf.values = @[[NSValue valueWithCATransform3D:j1], [NSValue valueWithCATransform3D:j2], [NSValue valueWithCATransform3D:ident]];
+        kf.keyTimes = @[@0.0, @0.55, @1.0];
+        kf.duration = 0.5;
+        kf.timingFunction = VNCurveEaseOut();
+    }
+    [_shellView.layer removeAnimationForKey:@"vnpop"];
+    [_shellView.layer addAnimation:kf forKey:@"vnpop"];
+}
+
+#pragma mark - 3-c-2) 레이어 레이아웃 · 테마별 연출
+
+- (void)layoutStaticLayers {
+    CGRect ib = _innerView.bounds;
+    if (ib.size.width < 1.0 || ib.size.height < 1.0) return;
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    _innerBgLayer.frame = ib;
+    _ambientLayer.frame = _ambientHost.bounds;
+    [VNTxn() commit];
+}
+
+- (void)layoutBorderLayer {
+    CGRect sb = _shellView.bounds;
+    if (sb.size.width < 1.0 || sb.size.height < 1.0) return;
+    VNTheme *t = [self currentTheme];
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    if (t.borderConic) {
+        CGFloat diag = sqrt(sb.size.width * sb.size.width + sb.size.height * sb.size.height) + 12.0;
+        _borderLayer.bounds = CGRectMake(0.0, 0.0, diag, diag);
+    } else {
+        _borderLayer.bounds = CGRectMake(0.0, 0.0, sb.size.width, sb.size.height);
+    }
+    _borderLayer.position = CGPointMake(sb.size.width / 2.0, sb.size.height / 2.0);
+    [VNTxn() commit];
+}
+
+- (void)rebuildFxForTheme:(VNTheme *)t {
+    NSArray *old = [_fxHost.layer.sublayers copy];
+    for (CALayer *l in old) [l removeFromSuperlayer];
+    _starLayers = nil;
+    _blobLayers = nil;
+    _scanReplicator = nil;
+    _scanLine = nil;
+    _scanBand = nil;
+    _chromeLayer = nil;
+
+    switch (t.fx) {
+        case VNFxStars: {
+            _starLayers = [NSMutableArray arrayWithCapacity:9];
+            NSArray *cols = @[VNHexColor(0xffffff, 1.0), VNHexColor(0xc7d2fe, 1.0), VNHexColor(0xffffff, 1.0),
+                              VNHexColor(0xbae6fd, 1.0), VNHexColor(0xffffff, 1.0), VNHexColor(0xddd6fe, 1.0),
+                              VNHexColor(0xffffff, 1.0), VNHexColor(0x93c5fd, 1.0), VNHexColor(0xffffff, 1.0)];
+            for (NSInteger i = 0; i < 9; i++) {
+                CALayer *d = VNNewLayer();
+                d.backgroundColor = ((UIColor *)cols[i]).CGColor;
+                d.opacity = 0.7;
+                [_fxHost.layer addSublayer:d];
+                [_starLayers addObject:d];
+            }
+            break;
+        }
+        case VNFxScan: {
+            _scanReplicator = VNNewReplicatorLayer();
+            _scanLine = VNNewLayer();
+            _scanLine.backgroundColor = VNHexColor(0x22c55e, 0.07).CGColor;
+            [_scanReplicator addSublayer:_scanLine];
+            [_fxHost.layer addSublayer:_scanReplicator];
+            _scanBand = VNNewGradientLayer();
+            _scanBand.type = VNGradAxial();
+            _scanBand.colors = @[(__bridge id)[UIColor clearColor].CGColor,
+                                 (__bridge id)VNHexColor(0x4ade80, 0.14).CGColor,
+                                 (__bridge id)[UIColor clearColor].CGColor];
+            _scanBand.locations = @[@0.0, @0.5, @1.0];
+            _scanBand.startPoint = CGPointMake(0.5, 0.0);
+            _scanBand.endPoint = CGPointMake(0.5, 1.0);
+            [_fxHost.layer addSublayer:_scanBand];
+            break;
+        }
+        case VNFxOcean: {
+            _blobLayers = [NSMutableArray arrayWithCapacity:2];
+            NSArray *cols = @[VNHexColor(0x2dd4bf, 0.28), VNHexColor(0x38bdf8, 0.24)];
+            for (NSInteger i = 0; i < 2; i++) {
+                CAGradientLayer *g = VNNewGradientLayer();
+                g.type = VNGradRadial();
+                g.startPoint = CGPointMake(0.5, 0.5);
+                g.endPoint = CGPointMake(1.0, 1.0);
+                g.colors = @[(__bridge id)((UIColor *)cols[i]).CGColor,
+                             (__bridge id)[UIColor clearColor].CGColor];
+                g.locations = @[@0.0, @1.0];
+                [_fxHost.layer addSublayer:g];
+                [_blobLayers addObject:g];
+            }
+            break;
+        }
+        case VNFxSunset: {
+            _blobLayers = [NSMutableArray arrayWithCapacity:2];
+            NSArray *cols = @[VNHexColor(0xfb923c, 0.28), VNHexColor(0xa855f7, 0.28)];
+            for (NSInteger i = 0; i < 2; i++) {
+                CAGradientLayer *g = VNNewGradientLayer();
+                g.type = VNGradRadial();
+                g.startPoint = CGPointMake(0.5, 0.5);
+                g.endPoint = CGPointMake(1.0, 1.0);
+                g.colors = @[(__bridge id)((UIColor *)cols[i]).CGColor,
+                             (__bridge id)[UIColor clearColor].CGColor];
+                g.locations = @[@0.0, @1.0];
+                [_fxHost.layer addSublayer:g];
+                [_blobLayers addObject:g];
+            }
+            break;
+        }
+        case VNFxChrome: {
+            _chromeLayer = VNNewGradientLayer();
+            _chromeLayer.type = VNGradAxial();
+            _chromeLayer.startPoint = CGPointMake(0.0, 0.0);
+            _chromeLayer.endPoint = CGPointMake(1.0, 1.0);
+            _chromeLayer.colors = @[(__bridge id)[UIColor colorWithWhite:1.0 alpha:0.16].CGColor,
+                                    (__bridge id)[UIColor clearColor].CGColor,
+                                    (__bridge id)VNHexColor(0xcbd5e1, 0.14).CGColor,
+                                    (__bridge id)[UIColor clearColor].CGColor,
+                                    (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.12].CGColor];
+            _chromeLayer.locations = @[@0.0, @0.32, @0.55, @0.78, @1.0];
+            [_fxHost.layer addSublayer:_chromeLayer];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (void)layoutFxLayers {
+    CGRect b = _fxHost.bounds;
+    CGFloat w = b.size.width, h = b.size.height;
+    if (w < 10.0 || h < 10.0) return;
+    _lastFxSize = b.size;
+    VNTheme *t = [self currentTheme];
+
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    switch (t.fx) {
+        case VNFxStars: {
+            static const CGFloat px[9] = {0.14, 0.28, 0.42, 0.66, 0.84, 0.78, 0.54, 0.18, 0.90};
+            static const CGFloat py[9] = {0.22, 0.68, 0.14, 0.28, 0.18, 0.76, 0.84, 0.82, 0.52};
+            static const CGFloat pr[9] = {1.6, 1.2, 2.0, 1.2, 1.8, 1.4, 1.2, 1.6, 1.2};
+            for (NSInteger i = 0; i < (NSInteger)_starLayers.count && i < 9; i++) {
+                CALayer *d = (CALayer *)_starLayers[(NSUInteger)i];
+                d.bounds = CGRectMake(0.0, 0.0, pr[i] * 2.0, pr[i] * 2.0);
+                d.cornerRadius = pr[i];
+                d.position = CGPointMake(w * px[i], h * py[i]);
+            }
+            break;
+        }
+        case VNFxScan: {
+            _scanReplicator.frame = b;
+            _scanLine.frame = CGRectMake(0.0, 0.0, w, 1.0);
+            _scanReplicator.instanceTransform = VN3DTranslation(0.0, 4.0, 0.0);
+            _scanReplicator.instanceCount = (NSInteger)ceil(h / 4.0) + 1;
+            _scanBand.bounds = CGRectMake(0.0, 0.0, w, h * 0.42);
+            _scanBand.position = CGPointMake(w / 2.0, -h * 0.21);
+            break;
+        }
+        case VNFxOcean: {
+            if (_blobLayers.count >= 2) {
+                CAGradientLayer *a = (CAGradientLayer *)_blobLayers[0];
+                CAGradientLayer *bb = (CAGradientLayer *)_blobLayers[1];
+                a.bounds = CGRectMake(0.0, 0.0, w * 0.90, h * 0.55);
+                a.position = CGPointMake(w * 0.30, h * 0.295);
+                bb.bounds = CGRectMake(0.0, 0.0, w * 0.80, h * 0.50);
+                bb.position = CGPointMake(w * 0.75, h * 0.70);
+            }
+            break;
+        }
+        case VNFxSunset: {
+            if (_blobLayers.count >= 2) {
+                CAGradientLayer *a = (CAGradientLayer *)_blobLayers[0];
+                CAGradientLayer *bb = (CAGradientLayer *)_blobLayers[1];
+                a.bounds = CGRectMake(0.0, 0.0, w * 0.95, h * 0.55);
+                a.position = CGPointMake(w * 0.355, h * 0.225);
+                bb.bounds = CGRectMake(0.0, 0.0, w * 0.80, h * 0.50);
+                bb.position = CGPointMake(w * 0.75, h * 0.75);
+            }
+            break;
+        }
+        case VNFxChrome: {
+            _chromeLayer.bounds = CGRectMake(0.0, 0.0, w * 2.2, h * 1.6);
+            _chromeLayer.position = CGPointMake(w / 2.0, h / 2.0);
+            break;
+        }
+        default:
+            break;
+    }
+    [VNTxn() commit];
+
+    [self startFxAnimationsForTheme:t];
+}
+
+- (void)startFxAnimationsForTheme:(VNTheme *)t {
+    CGRect b = _fxHost.bounds;
+    CGFloat w = b.size.width, h = b.size.height;
+    CAMediaTimingFunction *ease = VNCurveEaseInOut();
+    CAMediaTimingFunction *lin = VNCurveLinear();
+
+    switch (t.fx) {
+        case VNFxStars: {
+            for (NSInteger i = 0; i < (NSInteger)_starLayers.count; i++) {
+                CALayer *d = (CALayer *)_starLayers[(NSUInteger)i];
+                [d removeAnimationForKey:@"vntwinkle"];
+                CABasicAnimation *tw = VNNewBasicAnimation(@"opacity");
+                tw.fromValue = @(0.45);
+                tw.toValue = @(0.95);
+                tw.duration = 2.8;
+                tw.autoreverses = YES;
+                tw.repeatCount = HUGE_VALF;
+                tw.timingFunction = ease;
+                tw.timeOffset = (CGFloat)(i % 5) * 0.37;
+                [d addAnimation:tw forKey:@"vntwinkle"];
+            }
+            break;
+        }
+        case VNFxScan: {
+            [_scanBand removeAnimationForKey:@"vnscan"];
+            CABasicAnimation *ba = VNNewBasicAnimation(@"position.y");
+            ba.fromValue = @(-h * 0.21);
+            ba.toValue = @(h * 1.21);
+            ba.duration = 3.6;
+            ba.repeatCount = HUGE_VALF;
+            ba.timingFunction = lin;
+            [_scanBand addAnimation:ba forKey:@"vnscan"];
+            break;
+        }
+        case VNFxOcean:
+        case VNFxSunset: {
+            CGFloat dur = (t.fx == VNFxOcean) ? 7.0 : 8.0;
+            CGFloat dx = w * (t.fx == VNFxOcean ? 0.08 : 0.07);
+            CGFloat dy = h * (t.fx == VNFxOcean ? 0.06 : 0.05);
+            for (NSInteger i = 0; i < (NSInteger)_blobLayers.count; i++) {
+                CAGradientLayer *g = (CAGradientLayer *)_blobLayers[(NSUInteger)i];
+                [g removeAnimationForKey:@"vndrift"];
+                CGPoint p1 = CGPointMake(i == 0 ? -dx : dx, i == 0 ? -dy : dy);
+                CGPoint p2 = CGPointMake(i == 0 ? dx : -dx, i == 0 ? dy : -dy);
+                CAKeyframeAnimation *dr = VNNewKeyframeAnimation(@"transform.translation");
+                dr.values = @[[NSValue valueWithCGPoint:p1], [NSValue valueWithCGPoint:p2], [NSValue valueWithCGPoint:p1]];
+                dr.keyTimes = @[@0.0, @0.5, @1.0];
+                dr.duration = dur;
+                dr.repeatCount = HUGE_VALF;
+                dr.timingFunction = ease;
+                [g addAnimation:dr forKey:@"vndrift"];
+            }
+            break;
+        }
+        case VNFxChrome: {
+            [_chromeLayer removeAnimationForKey:@"vnchrome"];
+            CGFloat bw = w * 2.2;
+            CABasicAnimation *sl = VNNewBasicAnimation(@"position.x");
+            sl.fromValue = @(w / 2.0 - bw * 0.22);
+            sl.toValue = @(w / 2.0 + bw * 0.22);
+            sl.duration = 5.0;
+            sl.autoreverses = YES;
+            sl.repeatCount = HUGE_VALF;
+            sl.timingFunction = ease;
+            [_chromeLayer addAnimation:sl forKey:@"vnchrome"];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (void)layoutSheenLayer {
+    CGRect b = _sheenHost.bounds;
+    CGFloat w = b.size.width, h = b.size.height;
+    if (w < 10.0 || h < 10.0) return;
+    CGFloat bw = w * 0.48, bh = h * 1.25;
+
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    _sheenLayer.bounds = CGRectMake(0.0, 0.0, bw, bh);
+    _sheenLayer.position = CGPointMake(-bw, h / 2.0);
+    CATransform3D sk = VN3DIdentity();
+    sk.m12 = -0.404;
+    _sheenLayer.transform = sk;
+    [VNTxn() commit];
+
+    [_sheenLayer removeAnimationForKey:@"vnsheen"];
+    CAKeyframeAnimation *a = VNNewKeyframeAnimation(@"position.x");
+    a.values = @[@(-bw * 0.5), @(w * 0.22), @(w + bw * 0.5), @(w + bw * 0.5)];
+    a.keyTimes = @[@0.0, @0.18, @0.55, @1.0];
+    a.duration = 4.2;
+    a.repeatCount = HUGE_VALF;
+    CAMediaTimingFunction *e = VNCurveEaseInOut();
+    CAMediaTimingFunction *l = VNCurveLinear();
+    a.timingFunctions = @[e, e, l];
+    [_sheenLayer addAnimation:a forKey:@"vnsheen"];
+}
+
+- (void)layoutHoloGlareLayer {
+    CGRect b = _holoHost.bounds;
+    if (b.size.width < 10.0 || b.size.height < 10.0) return;
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    _holoGlareLayer.bounds = b;
+    _holoGlareLayer.position = CGPointMake(b.size.width / 2.0, b.size.height / 2.0);
+    [VNTxn() commit];
+    [self updateHoloGlareAtX:_glareX y:_glareY];
+}
+
+- (void)updateHoloGlareAtX:(CGFloat)x y:(CGFloat)y {
+    CGFloat gx = (x < 0.0) ? 0.0 : (x > 1.0 ? 1.0 : x);
+    CGFloat gy = (y < 0.0) ? 0.0 : (y > 1.0 ? 1.0 : y);
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    _holoGlareLayer.startPoint = CGPointMake(gx, gy);
+    _holoGlareLayer.endPoint = CGPointMake(gx + 0.42, gy + 0.36);
+    [VNTxn() commit];
+}
+
+#pragma mark - 3-c-3) 파티클 버스트 (스파크 · 워프 · 물방울 · 매트릭스 글리프)
+
+static void VNSpawnSparks(CALayer *host, NSArray *colors, CGPoint center, CGFloat cardW, CGFloat cardH) {
+    NSUInteger nc = colors.count;
+    CAMediaTimingFunction *easeOut = VNCurveEaseOut();
+    CAMediaTimingFunction *easeIn = VNCurveEaseIn();
+    for (NSInteger i = 0; i < 36; i++) {
+        UIColor *col = (UIColor *)colors[(NSUInteger)i % nc];
+        CGFloat ang = ((CGFloat)(2.0 * M_PI * i) / 36.0) + (VNRand01() - 0.5) * 0.25;
+        CGFloat spd = 90.0 + VNRand01() * 200.0;
+        CGFloat vx = cos(ang) * spd;
+        CGFloat vy = sin(ang) * spd - 26.0;
+        CGFloat life = 0.72 + VNRand01() * 0.38;
+        CGFloat r = 1.5 + VNRand01() * 2.6;
+        CGPoint p0 = CGPointMake(center.x + (VNRand01() - 0.5) * cardW * 0.5,
+                                 center.y + (VNRand01() - 0.5) * cardH * 0.4);
+        CGPoint p1 = CGPointMake(p0.x + vx * life * 0.45, p0.y + vy * life * 0.45 + 10.0);
+        CGPoint p2 = CGPointMake(p0.x + vx * life * 0.80, p0.y + vy * life * 0.80 + 34.0);
+
+        CALayer *d = VNNewLayer();
+        d.bounds = CGRectMake(0.0, 0.0, r * 2.0, r * 2.0);
+        d.cornerRadius = r;
+        d.backgroundColor = col.CGColor;
+        d.position = p0;
+        d.opacity = 0.0;
+        [host addSublayer:d];
+
+        CAKeyframeAnimation *pa = VNNewKeyframeAnimation(@"position");
+        pa.values = @[[NSValue valueWithCGPoint:p0], [NSValue valueWithCGPoint:p1], [NSValue valueWithCGPoint:p2]];
+        pa.keyTimes = @[@0.0, @0.45, @1.0];
+        pa.duration = life;
+        pa.timingFunction = easeOut;
+
+        CABasicAnimation *oa = VNNewBasicAnimation(@"opacity");
+        oa.fromValue = @(1.0);
+        oa.toValue = @(0.0);
+        oa.duration = life;
+        oa.timingFunction = easeIn;
+
+        CABasicAnimation *sa = VNNewBasicAnimation(@"transform.scale");
+        sa.fromValue = @(1.0);
+        sa.toValue = @(0.45);
+        sa.duration = life;
+
+        CAAnimationGroup *g = VNNewAnimationGroup();
+        g.animations = @[pa, oa, sa];
+        g.duration = life;
+        [d addAnimation:g forKey:@"vnburst"];
+    }
+}
+
+static void VNSpawnWarp(CALayer *host, NSArray *colors, CGPoint center, CGFloat cardW, CGFloat cardH) {
+    NSUInteger nc = colors.count;
+    CAMediaTimingFunction *easeOut = VNCurveEaseOut();
+    for (NSInteger i = 0; i < 42; i++) {
+        UIColor *col = (UIColor *)colors[(NSUInteger)i % nc];
+        CGFloat ang = VNRand01() * (CGFloat)(2.0 * M_PI);
+        CGFloat dist = 14.0 + VNRand01() * 56.0;
+        CGFloat spd = 150.0 + VNRand01() * 260.0;
+        CGFloat life = 0.55 + VNRand01() * 0.30;
+        CGFloat len = 14.0 + VNRand01() * 24.0;
+        CGFloat thick = 1.4 + VNRand01() * 2.0;
+        CGPoint p0 = CGPointMake(center.x + cos(ang) * dist, center.y + sin(ang) * dist);
+        CGFloat travel = spd * life;
+        CGPoint p1 = CGPointMake(p0.x + cos(ang) * travel, p0.y + sin(ang) * travel);
+
+        CALayer *s = VNNewLayer();
+        s.bounds = CGRectMake(0.0, 0.0, len, thick);
+        s.cornerRadius = thick / 2.0;
+        s.backgroundColor = col.CGColor;
+        s.position = p0;
+        s.opacity = 0.0;
+        s.transform = VN3DRotate(VN3DIdentity(), ang, 0.0, 0.0, 1.0);
+        [host addSublayer:s];
+
+        CABasicAnimation *pa = VNNewBasicAnimation(@"position");
+        pa.fromValue = [NSValue valueWithCGPoint:p0];
+        pa.toValue = [NSValue valueWithCGPoint:p1];
+        pa.duration = life;
+        pa.timingFunction = easeOut;
+
+        CABasicAnimation *oa = VNNewBasicAnimation(@"opacity");
+        oa.fromValue = @(1.0);
+        oa.toValue = @(0.0);
+        oa.duration = life;
+        oa.timingFunction = easeOut;
+
+        CABasicAnimation *wa = VNNewBasicAnimation(@"bounds.size.width");
+        wa.fromValue = @(len);
+        wa.toValue = @(len * 2.0);
+        wa.duration = life;
+        wa.timingFunction = easeOut;
+
+        CAAnimationGroup *g = VNNewAnimationGroup();
+        g.animations = @[pa, oa, wa];
+        g.duration = life;
+        [s addAnimation:g forKey:@"vnburst"];
+    }
+}
+
+static void VNSpawnBubbles(CALayer *host, NSArray *colors, CGPoint center, CGFloat cardW, CGFloat cardH) {
+    NSUInteger nc = colors.count;
+    CAMediaTimingFunction *easeOut = VNCurveEaseOut();
+    CAMediaTimingFunction *lin = VNCurveLinear();
+    for (NSInteger i = 0; i < 28; i++) {
+        UIColor *col = (UIColor *)colors[(NSUInteger)i % nc];
+        CGFloat r = 3.0 + VNRand01() * 5.0;
+        CGFloat x = center.x + (VNRand01() - 0.5) * cardW * 0.9;
+        CGFloat y = center.y + cardH * 0.5 - VNRand01() * cardH * 0.45;
+        CGFloat rise = 34.0 + VNRand01() * 64.0;
+        CGFloat drift = (VNRand01() - 0.5) * 22.0;
+        CGFloat life = 1.05 + VNRand01() * 0.45;
+        CGPoint p0 = CGPointMake(x, y);
+        CGPoint pm = CGPointMake(x + drift * 0.5, y - rise * 0.5);
+        CGPoint p2 = CGPointMake(x + drift, y - rise);
+
+        CALayer *b = VNNewLayer();
+        b.bounds = CGRectMake(0.0, 0.0, r * 2.0, r * 2.0);
+        b.cornerRadius = r;
+        b.backgroundColor = [UIColor clearColor].CGColor;
+        b.borderWidth = 1.6;
+        b.borderColor = col.CGColor;
+        b.position = p0;
+        b.opacity = 0.0;
+        [host addSublayer:b];
+
+        CAKeyframeAnimation *pa = VNNewKeyframeAnimation(@"position");
+        pa.values = @[[NSValue valueWithCGPoint:p0], [NSValue valueWithCGPoint:pm], [NSValue valueWithCGPoint:p2]];
+        pa.keyTimes = @[@0.0, @0.5, @1.0];
+        pa.duration = life;
+        pa.timingFunction = easeOut;
+
+        CABasicAnimation *oa = VNNewBasicAnimation(@"opacity");
+        oa.fromValue = @(0.9);
+        oa.toValue = @(0.0);
+        oa.duration = life;
+        oa.timingFunction = lin;
+
+        CABasicAnimation *sa = VNNewBasicAnimation(@"transform.scale");
+        sa.fromValue = @(0.8);
+        sa.toValue = @(1.18);
+        sa.duration = life;
+
+        CAAnimationGroup *g = VNNewAnimationGroup();
+        g.animations = @[pa, oa, sa];
+        g.duration = life;
+        [b addAnimation:g forKey:@"vnburst"];
+    }
+}
+
+static void VNSpawnMatrixGlyphs(CALayer *host, NSArray *colors, CGPoint center, CGFloat cardW, CGFloat cardH) {
+    static const char *glyphs = "01UNDO$#";
+    NSUInteger gl = strlen(glyphs);
+    NSUInteger nc = colors.count;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    CAMediaTimingFunction *lin = VNCurveLinear();
+    for (NSInteger i = 0; i < 26; i++) {
+        UIColor *col = (UIColor *)colors[(NSUInteger)i % nc];
+        CGFloat fs = 11.0 + VNRand01() * 5.0;
+        CGFloat x = center.x + (VNRand01() - 0.5) * cardW * 0.86;
+        CGFloat y = center.y - cardH * 0.5 + 6.0 + VNRand01() * cardH * 0.62;
+        CGFloat life = 1.05 + VNRand01() * 0.45;
+        CGFloat fall = 46.0 + VNRand01() * 66.0;
+        char ch[2];
+        ch[0] = glyphs[arc4random_uniform((uint32_t)gl)];
+        ch[1] = 0;
+
+        CATextLayer *tl = VNNewTextLayer();
+        tl.contentsScale = scale;
+        tl.string = [NSString stringWithUTF8String:ch];
+        tl.font = (__bridge CFTypeRef)@"Menlo-Bold";
+        tl.fontSize = fs;
+        tl.foregroundColor = col.CGColor;
+        tl.alignmentMode = VNTextAlignCenter();
+        tl.bounds = CGRectMake(0.0, 0.0, 18.0, 20.0);
+        tl.position = CGPointMake(x, y);
+        tl.opacity = 0.0;
+        [host addSublayer:tl];
+
+        CABasicAnimation *pa = VNNewBasicAnimation(@"position.y");
+        pa.fromValue = @(y);
+        pa.toValue = @(y + fall);
+        pa.duration = life;
+        pa.timingFunction = lin;
+
+        CABasicAnimation *oa = VNNewBasicAnimation(@"opacity");
+        oa.fromValue = @(1.0);
+        oa.toValue = @(0.0);
+        oa.duration = life;
+        oa.timingFunction = lin;
+
+        CAAnimationGroup *g = VNNewAnimationGroup();
+        g.animations = @[pa, oa];
+        g.duration = life;
+        [tl addAnimation:g forKey:@"vnburst"];
+    }
+}
+
+- (void)spawnBurstForTheme:(VNTheme *)t {
+    if (!_burstHost || t.burst == VNBurstNone || t.burstColors.count == 0) return;
+    if (_innerView.bounds.size.width < 10.0) return;
+
+    CGRect cardRect = [self.view convertRect:_innerView.bounds fromView:_innerView];
+    CGFloat cw = cardRect.size.width, ch = cardRect.size.height;
+    if (cw < 10.0 || ch < 10.0) return;
+    CGPoint center = CGPointMake(cardRect.origin.x + cw / 2.0, cardRect.origin.y + ch / 2.0);
+
+    _burstToken += 1;
+    NSInteger token = _burstToken;
+    NSArray *old = [_burstHost.layer.sublayers copy];
+    for (CALayer *l in old) [l removeFromSuperlayer];
+
+    __weak typeof(self) ws = self;
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    switch (t.burst) {
+        case VNBurstSpark:
+        case VNBurstDust:
+            VNSpawnSparks(_burstHost.layer, t.burstColors, center, cw, ch);
+            break;
+        case VNBurstWarp:
+            VNSpawnWarp(_burstHost.layer, t.burstColors, center, cw, ch);
+            break;
+        case VNBurstBubble:
+            VNSpawnBubbles(_burstHost.layer, t.burstColors, center, cw, ch);
+            break;
+        case VNBurstMatrix:
+            VNSpawnMatrixGlyphs(_burstHost.layer, t.burstColors, center, cw, ch);
+            break;
+        default:
+            break;
+    }
+    [VNTxn() setCompletionBlock:^{
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        if (token != s->_burstToken) return;
+        NSArray *subs = [s->_burstHost.layer.sublayers copy];
+        for (CALayer *l in subs) [l removeFromSuperlayer];
+    }];
+    [VNTxn() commit];
+}
+
+#pragma mark - 3-c-4) 설정 행 만들기 · 토글 핸들러
+
+- (UIView *)wrappedLabelText:(NSString *)text font:(UIFont *)font color:(UIColor *)color insets:(UIEdgeInsets)insets {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    l.text = text;
+    l.font = font;
+    l.textColor = color;
+    l.numberOfLines = 0;
+    UIStackView *w = [[UIStackView alloc] initWithArrangedSubviews:@[l]];
+    w.layoutMarginsRelativeArrangement = YES;
+    w.layoutMargins = insets;
+    return w;
+}
+
+- (UIView *)sectionHeader:(NSString *)text {
+    return [self wrappedLabelText:text
+                             font:[UIFont systemFontOfSize:11.5 weight:UIFontWeightBold]
+                            color:[UIColor colorWithWhite:1.0 alpha:0.58]
+                           insets:UIEdgeInsetsMake(4.0, 4.0, 0.0, 4.0)];
+}
+
+- (UIView *)sectionFooter:(NSString *)text {
+    return [self wrappedLabelText:text
+                             font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightRegular]
+                            color:[UIColor colorWithWhite:1.0 alpha:0.45]
+                           insets:UIEdgeInsetsMake(0.0, 4.0, 2.0, 4.0)];
+}
+
+- (void)addSwitchRowTitle:(NSString *)title detail:(NSString *)detail on:(BOOL)on tag:(NSInteger)tag action:(SEL)action {
+    VNSettingRowView *row = [[VNSettingRowView alloc] initWithTitle:title detail:detail hasSwitch:YES];
+    row.sw.tag = tag;
+    [row.sw setOn:on animated:NO];
+    [row.sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [_switches addObject:row.sw];
+    [_rows addObject:row];
+    [_stack addArrangedSubview:row];
+}
+
+- (void)addInfoRowTitle:(NSString *)title detail:(NSString *)detail {
+    VNSettingRowView *row = [[VNSettingRowView alloc] initWithTitle:title detail:detail hasSwitch:NO];
+    [_rows addObject:row];
+    [_stack addArrangedSubview:row];
+}
+
+- (void)adsChanged:(VNGlassSwitch *)sw {
+    VNSetBool(kKeyAdsHidden, sw.isOn);
+    [self showRestartAlertWithTitle:@"광고 숨김"];
+}
+
+- (void)projectionChanged:(VNGlassSwitch *)sw {
+    VNSetBool(kKeyProjection, sw.isOn);
+    [self showRestartAlertWithTitle:@"삭제된 메시지 보기"];
+}
+
+- (void)badgeChanged:(VNGlassSwitch *)sw {
+    VNSetBool(kKeyBadge, sw.isOn);
+    [self showRestartAlertWithTitle:@"삭제된 메시지 [삭제됨] 표시"];
+}
+
+- (void)shakeChanged:(VNGlassSwitch *)sw { VNSetBool(kKeyShakeMenu, sw.isOn); }
+- (void)hapticsChanged:(VNGlassSwitch *)sw { VNSetBool(kKeyHaptics, sw.isOn); }
+
+- (void)showRestartAlertWithTitle:(NSString *)title {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                               message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark - 3-c-5) 스위처 동작 · 닫기 · holo 기울이기
+
+- (void)headThemeTapped {
+    [self toggleDrawer];
+}
+
+- (void)themeCellTapped:(VNThemeCell *)cell {
+    [self applyThemeIndex:cell.tag animated:YES burst:YES haptic:YES];
+}
+
+- (void)cycleThemeBy:(NSInteger)dir {
+    [self applyThemeIndex:_themeIndex + dir animated:YES burst:YES haptic:YES];
+}
+
+- (void)prevTapped { [self cycleThemeBy:-1]; }
+- (void)nextTapped { [self cycleThemeBy:1]; }
+- (void)nameTapped { [self cycleThemeBy:1]; }
+
+- (void)toggleDrawer {
+    _drawerOpen = !_drawerOpen;
+    _drawerHeight.constant = _drawerOpen ? 120.0 : 0.0;
+    [_headThemeBtn setOpenStyle:_drawerOpen];
+    VNLightHaptic();
+    __weak typeof(self) ws = self;
+    [UIView animateWithDuration:0.28 delay:0.0 usingSpringWithDamping:0.9 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        __strong typeof(ws) s = ws;
+        if (!s) return;
+        s->_drawerHost.alpha = s->_drawerOpen ? 1.0 : 0.0;
+        [s.view layoutIfNeeded];
+    } completion:nil];
 }
 
 - (void)backdropTapped:(UITapGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateEnded) [self close];
 }
 
+- (void)closeTapped {
+    [self close];
+}
+
 - (void)close {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    switch (section) {
-        case 0: return @"보호";
-        case 1: return @"제스처";
-        default: return @"정보";
+- (void)handleTiltPan:(UIPanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan || g.state == UIGestureRecognizerStateChanged) {
+        CGPoint p = [g locationInView:_innerView];
+        CGFloat w = _innerView.bounds.size.width;
+        CGFloat h = _innerView.bounds.size.height;
+        if (w < 1.0 || h < 1.0) return;
+        CGFloat px = p.x / w;
+        if (px < 0.0) px = 0.0;
+        if (px > 1.0) px = 1.0;
+        CGFloat py = p.y / h;
+        if (py < 0.0) py = 0.0;
+        if (py > 1.0) py = 1.0;
+        CGFloat ry = (px - 0.5) * 18.0 * (CGFloat)M_PI / 180.0;
+        CGFloat rx = (0.5 - py) * 14.0 * (CGFloat)M_PI / 180.0;
+        CATransform3D tt = VN3DIdentity();
+        tt.m34 = -1.0 / 1100.0;
+        tt = VN3DRotate(tt, rx, 1.0, 0.0, 0.0);
+        tt = VN3DRotate(tt, ry, 0.0, 1.0, 0.0);
+        tt = VN3DScale(tt, 1.02, 1.02, 1.0);
+        _glareX = px;
+        _glareY = py;
+        [VNTxn() begin];
+        [VNTxn() setDisableActions:YES];
+        _shellView.layer.transform = tt;
+        [VNTxn() commit];
+        [self updateHoloGlareAtX:px y:py];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled ||
+               g.state == UIGestureRecognizerStateFailed) {
+        CALayer *pl = _shellView.layer.presentationLayer ? (CALayer *)_shellView.layer.presentationLayer : _shellView.layer;
+        CATransform3D from = pl.transform;
+        _shellView.layer.transform = VN3DIdentity();
+        CABasicAnimation *back = VNNewBasicAnimation(@"transform");
+        back.fromValue = [NSValue valueWithCATransform3D:from];
+        back.toValue = [NSValue valueWithCATransform3D:VN3DIdentity()];
+        back.duration = 0.35;
+        back.timingFunction = VNNewTimingCurve(0.22f, 1.0f, 0.36f, 1.0f);
+        [_shellView.layer addAnimation:back forKey:@"vntiltback"];
+        _glareX = 0.5;
+        _glareY = 0.4;
+        [self updateHoloGlareAtX:0.5 y:0.4];
     }
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"광고 숨김과 삭제 메시지 표시 설정은 앱을 완전히 종료했다가 다시 켜야 적용됩니다.";
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if (g != _tiltPan) return YES;
+    if (![[self currentTheme].key isEqualToString:@"holo"]) return NO;
+    UIView *v = touch.view;
+    UIView *p = v;
+    while (p && p != _innerView) {
+        if ([p isKindOfClass:[UIControl class]]) return NO;
+        p = p.superview;
     }
-    if (section == 1) {
-        return @"카카오톡 화면 아무 곳에서나 기기를 흔들면 이 메뉴가 열립니다. 상단 길게 누르기·세 손가락 두 번 탭은 흔들기 설정을 꺼도 사용할 수 있습니다.";
-    }
-    return nil;
+    if ([v isDescendantOfView:_scrollView]) return NO;
+    return YES;
 }
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    switch (section) {
-        case 0: return 3;
-        case 1: return 3;    // (v21) 흔들기 · 진동 · 상단 길게 누르기/세 손가락 안내
-        default: return 2;   // 버전 · 적용 중인 패치
-    }
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *reuse = @"vanish.cell";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    }
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;   // (v11) 재사용 셀까지 초기화
-    cell.textLabel.textColor = [UIColor labelColor];
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
-
-    if (indexPath.section == 0) {
-        if (indexPath.row == 0) {
-            cell.textLabel.text = @"광고 숨김";
-            cell.detailTextLabel.text = @"채팅목록·친구피드 광고를 불러오지 않습니다";
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = VNBool(kKeyAdsHidden, YES);
-            sw.tag = 100;
-            [sw addTarget:self action:@selector(adsChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        } else if (indexPath.row == 1) {
-            cell.textLabel.text = @"삭제된 메시지 보기";
-            cell.detailTextLabel.text = @"상대가 삭제한 텍스트·사진·동영상을 원문 그대로 표시";
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = VNBool(kKeyProjection, YES);
-            sw.tag = 101;
-            [sw addTarget:self action:@selector(projectionChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        } else {
-            cell.textLabel.text = @"삭제된 메시지 [삭제됨] 표시";
-            cell.detailTextLabel.text = @"상대가 삭제한 텍스트 메시지 앞에 [삭제됨] 표시 (일반채팅은 복호화 후 적용)";
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = VNBool(kKeyBadge, YES);
-            sw.tag = 102;
-            [sw addTarget:self action:@selector(badgeChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        }
-    } else if (indexPath.section == 1) {
-        if (indexPath.row == 0) {
-            cell.textLabel.text = @"흔들어서 메뉴 열기";
-            cell.detailTextLabel.text = @"기기를 흔들면 이 화면이 열립니다";
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = VNBool(kKeyShakeMenu, YES);
-            [sw addTarget:self action:@selector(shakeChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        } else if (indexPath.row == 1) {
-            cell.textLabel.text = @"진동 피드백";
-            cell.detailTextLabel.text = @"흔들었을 때 짧게 진동";
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = VNBool(kKeyHaptics, YES);
-            [sw addTarget:self action:@selector(hapticsChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        } else {
-            cell.textLabel.text = @"상단 길게 누르기 · 세 손가락 두 번 탭";
-            cell.detailTextLabel.text = @"화면 상단(110pt)을 0.6초 길게 누르거나 세 손가락을 두 번 탭하면 열립니다";
-        }
-    } else {
-        if (indexPath.row == 0) {
-            cell.textLabel.text = @"버전";
-            cell.detailTextLabel.text = @"Undo 1.1 (Fast)";
-            cell.textLabel.textColor = [UIColor labelColor];
-        } else {
-            cell.textLabel.text = @"적용 중인 패치";
-            cell.detailTextLabel.text = @"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치";
-            cell.textLabel.textColor = [UIColor labelColor];
-        }
-    }
-    return cell;
-}
-
-- (void)adsChanged:(UISwitch *)sw {
-    VNSetBool(kKeyAdsHidden, sw.on);
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"광고 숨김"
-        message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-
-- (void)projectionChanged:(UISwitch *)sw {
-    VNSetBool(kKeyProjection, sw.on);
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"삭제된 메시지 보기"
-        message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-
-- (void)badgeChanged:(UISwitch *)sw {
-    VNSetBool(kKeyBadge, sw.on);
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"삭제된 메시지 [삭제됨] 표시"
-        message:@"앱을 완전히 종료했다가 다시 켜면 적용됩니다."
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"확인" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-
-- (void)shakeChanged:(UISwitch *)sw { VNSetBool(kKeyShakeMenu, sw.on); }
-- (void)hapticsChanged:(UISwitch *)sw { VNSetBool(kKeyHaptics, sw.on); }
 
 @end
 
@@ -4551,6 +6546,12 @@ static inline CGAffineTransform VNIdentityTransform(void) {
         blur.alpha = 0.0;
         card.alpha = 0.0;
         card.transform = VNScaleTransform(0.45, 0.45);
+
+        // (Undo 1.2) 테마별 등장 전환 — flip 계열 테마(네온·홀로·크롬·매트릭스·스페이스)는 3D 플립 팝
+        if ([settings wantsFlipEntrance]) {
+            [self animateFlipInWithCard:card blur:blur context:transitionContext];
+            return;
+        }
 
         // 배경 블러는 부드럽게 페이드 인
         [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
@@ -4604,6 +6605,41 @@ static inline CGAffineTransform VNIdentityTransform(void) {
             [transitionContext completeTransition:YES];
         }];
     }
+}
+
+// (Undo 1.2) flip 계열 테마 등장: rotateX 26° · rotateY -18° · scale 0.82 → identity (0.58초)
+- (void)animateFlipInWithCard:(UIView *)card blur:(UIView *)blur
+                       context:(id<UIViewControllerContextTransitioning>)transitionContext {
+    card.transform = VNIdentityTransform();
+    card.layer.transform = VN3DIdentity();
+    card.alpha = 0.0;
+    blur.alpha = 0.0;
+    card.layer.transform = VN3DIdentity();
+    CATransform3D from = VN3DIdentity();
+    from = VN3DTranslate(from, 0.0, 24.0, 0.0);
+    from = VN3DRotate(from, 26.0 * (CGFloat)M_PI / 180.0, 1.0, 0.0, 0.0);
+    from = VN3DRotate(from, -18.0 * (CGFloat)M_PI / 180.0, 0.0, 1.0, 0.0);
+    from = VN3DScale(from, 0.82, 0.82, 1.0);
+    CABasicAnimation *flip = VNNewBasicAnimation(@"transform");
+    flip.fromValue = [NSValue valueWithCATransform3D:from];
+    flip.toValue = [NSValue valueWithCATransform3D:VN3DIdentity()];
+    flip.duration = 0.58;
+    flip.timingFunction = VNNewTimingCurve(0.2f, 0.9f, 0.28f, 1.0f);
+    [VNTxn() begin];
+    [VNTxn() setCompletionBlock:^{
+        card.layer.transform = VN3DIdentity();
+        card.alpha = 1.0;
+        blur.alpha = 1.0;
+        [card setNeedsLayout];
+        [card layoutIfNeeded];
+        [transitionContext completeTransition:YES];
+    }];
+    [card.layer addAnimation:flip forKey:@"vnpresentflip"];
+    [VNTxn() commit];
+    [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        card.alpha = 1.0;
+        blur.alpha = 1.0;
+    } completion:nil];
 }
 
 @end
