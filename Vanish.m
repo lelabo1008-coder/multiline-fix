@@ -308,6 +308,19 @@
 //                        — (4) VNCAConstString 심볼명 오타 수정: kCAGradientLayerConic/Axial/Radial, kCAAlignmentCenter
 //                              (dlsym 실패로 폴백 문자열 "conic"/"center" 등이 쓰이던 것).
 //                        — 스위치(48×28)·테마 10종·스위처·내부 키·Undo 1.1 훅·오프셋 그대로.
+//                  · Undo 1.2.4 (Fast) (2026-12-28): Undo 1.2.3 실기기 제보 — 실행 직후 오픈채팅 표에서 '댓글 모아보기'가 슉 올라오던 움직임 제거.
+//                        표시 버전 "Undo 1.2.4 (Fast)".
+//                        — (1) 원인: VNOCScheduleHeightRefresh 의 [t beginUpdates]/[t endUpdates] 가 UIKit 기본 애니메이션(~0.3s)으로
+//                              광고 행(ChatsListAdCell, 66pt)을 접어 그 아래 '댓글 모아보기'가 서서히 올라왔다
+//                              (17-28-23 녹화 24~34프레임: 행 피치 172→88.3px, 약 10프레임 = 0.33s).
+//                              → [UIView performWithoutAnimation:^{ beginUpdates; endUpdates; layoutIfNeeded; }] + CATransaction begin/setDisableActions:YES/commit
+//                                로 움직임 없이 같은 턴에 즉시 접힘. reloadRowsAtIndexPaths: 는 계속 쓰지 않는다(diffable 스냅샷 충돌).
+//                                window == nil 가드 · vnOpenChatRefreshPending 합침 · 상한 256 · @try/@catch 유지.
+//                        — (2) 간격 실측(590×1280 원본 녹화): 광고 행 삽입 전(17~23프레임) 행 피치 88.23px/88.28px,
+//                              접힘이 끝난 뒤(40~72프레임) 88.24px/88.26px — 같다. f_05(540×1172)의 80.82 vs 81.79px 차이는
+//                              애니메이션 꼬리(프레임 34~35) 때문이었고 최종 상태는 등간격. heightForRow / estimatedHeightForRow 의 0.0 반환 유지.
+//                        — (3) didMoveToWindow 보완 훅에 _TtC9KakaoTalk15ChatsListAdCell 추가(오픈채팅 1-2 광고 행, 66pt).
+//                              기존 OpenChatsFeedADTableViewCell 훅과 같은 VNOCAdCellDidMoveToWindow 사용 — 이름 기반 판별이고 UITableView 체인이 없으면 무동작.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -3987,6 +4000,9 @@ static id VNOCDelegateForTable(UITableView *tv) {
 }
 
 // set 이 바뀌었을 때 행을 넣고 빼지 않고 높이만 다시 물어보게 한다(reloadRows 금지 — diffable 충돌).
+// (Undo 1.2.4) CATransaction 런타임 조회 헬퍼 — 정의는 아래(QuartzCore 섹션)에 있다.
+static id VNTxn(void);
+
 static void VNOCScheduleHeightRefresh(id vc, UITableView *tv) {
     if (!vc || !tv) return;
     // tableView 는 VC 뷰 계층이 소유하고 tv.delegate/dataSource 는 weak 라 강한 연관참조로 순환이 없다.
@@ -4003,10 +4019,23 @@ static void VNOCScheduleHeightRefresh(id vc, UITableView *tv) {
         if (vnOpenChatRefreshCount >= 256) return;  // 안전 상한 (v9: 32 → 256)
         vnOpenChatRefreshCount++;
         int k = __atomic_fetch_add(&vnOpenChatReloadLogs, 1, __ATOMIC_RELAXED);
-        if (k < 8) VNLog(@"[Vanish][oc] height refresh (begin/endUpdates)");
+        if (k < 8) VNLog(@"[Vanish][oc] height refresh (begin/endUpdates, no animation)");
         @try {
-            [t beginUpdates];
-            [t endUpdates];
+            // (Undo 1.2.4) 기본 beginUpdates/endUpdates 는 행 높이 변화를 UIKit 기본 애니메이션(~0.3s)으로 접어
+            //   '댓글 모아보기'가 슉 올라왔다 → 애니메이션을 끈 채 즉시 접고 같은 턴에 레이아웃까지 확정한다.
+            //   (reloadRowsAtIndexPaths: 금지 — diffable 스냅샷과 겹치면 NSInternalInconsistencyException)
+            id caTxn = VNTxn();                        // CATransaction (QuartzCore 런타임 조회 — 링크 없음)
+            BOOL caTxnOpen = NO;
+            @try {
+                if (caTxn) { [caTxn begin]; [caTxn setDisableActions:YES]; caTxnOpen = YES; }
+                [UIView performWithoutAnimation:^{
+                    [t beginUpdates];
+                    [t endUpdates];
+                    [t layoutIfNeeded];
+                }];
+            } @finally {
+                if (caTxnOpen) [caTxn commit];
+            }
         } @catch (NSException *e) {
             if (vnOpenChatRefreshFailLogs < 4) {
                 vnOpenChatRefreshFailLogs++;
@@ -4199,6 +4228,14 @@ static void VNHookOpenChatsTable(void) {
     BOOL moveHooked = NO;
     if (adCellCls && class_getInstanceMethod(adCellCls, sMove)) {
         VNHookMethod(adCellCls, sMove, (IMP)VNOCAdCellDidMoveToWindow);
+        moveHooked = YES;
+    }
+    // (Undo 1.2.4) 오픈채팅 1-2 광고 행은 KakaoTalk.ChatsListAdCell(h=66) — 이 클래스도 window 부착 시점에 등록한다.
+    //   (그동안 didMoveToSuperview 숨김 훅만 있고 didMoveToWindow 등록 훅이 빠져 있었다. 이름 기반 VNOCIsAdCell 판별,
+    //    superview 체인에 UITableView 가 없으면(예: 일반채팅 목록 UICollectionView) 그대로 빠져나온다.)
+    Class chatsAdCls = NSClassFromString(@"_TtC9KakaoTalk15ChatsListAdCell");
+    if (chatsAdCls && class_getInstanceMethod(chatsAdCls, sMove)) {
+        VNHookMethod(chatsAdCls, sMove, (IMP)VNOCAdCellDidMoveToWindow);
         moveHooked = YES;
     }
     VNLog(@"[Vanish][oc] hooks %d/5 installed, ad cell didMoveToWindow %@ (collapse %@)",
@@ -5517,7 +5554,7 @@ static void VNDisableScrollEdgeEffects(UIScrollView *sv) {
     // 정보
     UIView *h2 = [self sectionHeader:@"정보"];
     [_stack addArrangedSubview:h2];
-    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2.3 (Fast)"];
+    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2.4 (Fast)"];
     [self addInfoRowTitle:@"적용 중인 패치" detail:@"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치"];
 
     // ── 푸터: Fast · v26.11.2 | ‹ 테마명 › 순환 스위처
