@@ -275,6 +275,14 @@
 //                          선택 테마는 클론 번들별 NSUserDefaults("vanish.popup.theme.v1") 에 저장.
 //                        — 기존 토글 5개·안내 3행·동작·내부 키·Undo 1.1 훅(66pt 공백·보이스톡 콜백 제거·CallKit 0.35s 폴백) 그대로 유지.
 //                        — 표시 버전 "Undo 1.2 (Fast)". 빌드 워크플로에 -framework QuartzCore 추가(공개 프레임워크).
+//                  · Undo 1.2.1 (Fast) (2026-12-28): Undo 1.2 실기기 제보 버그 수정 — 표시 버전 "Undo 1.2.1 (Fast)".
+//                        — (1) 스위치 늘어짐 수정: VNSettingRowView 의 VNGlassSwitch 에 폭 48·높이 28 필수 제약 + hugging/compression resistance Required,
+//                              knobFrame 은 실제 bounds 폭에서 계산(_on ? width-25 : 3) — 어떤 레이아웃 패스에서도 오른쪽/왼쪽 끝에 고정.
+//                        — (2) 등장 애니메이션을 미니앱 시안(index.html)과 일치: flipPop(rotateX 26°·rotateY -18°·scale 0.82·translateY 24 → 55% 오버슈트 → identity, 0.58s) /
+//                              jellyPop(scale(0.68,1.24)→(1.06,0.94)→(0.97,1.03)→(1.015,0.99)→identity, 0.62s) 키프레임 + 구간별 CSS cubic-bezier.
+//                              CSS `.popup-zone { perspective: 1100px }` 와 동일하게 부모 레이어 sublayerTransform.m34 = -1/1100, 카드 alpha 0.14s·블러 0.22s ease-out.
+//                        — (3) 첫 열림 파티클 버스트를 전환 시작 직후(0.09s)로 당김. (4) 헤더 부제목 adjustsFontSizeToFitWidth(minimumScaleFactor 0.72)로 말줄임 제거.
+//                        — 테마 10종·스위처·내부 키·Undo 1.1 훅·오프셋 그대로.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -4229,7 +4237,7 @@ static void VNHookChatList(void) {
     VNLog(@"[Vanish][chatlist] hook installed (willDisplayCell, %s)", types);
 }
 
-#pragma mark - 3) 설정 화면 (Undo 1.2 — 다크 글라스 팝업 · 10종 테마)
+#pragma mark - 3) 설정 화면 (Undo 1.2.1 — 다크 글라스 팝업 · 10종 테마)
 
 // (Undo 1.2) 흔들기 팝업(설정 카드)을 다크 글라스 UI 로 교체한다.
 //   · 미니앱 시안 work/undo_popup_themes/index.html 의 10종 테마(기본: space 스페이스 워프)를
@@ -4760,13 +4768,17 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 }
 - (CGSize)intrinsicContentSize { return CGSizeMake(48.0, 28.0); }
 - (CGRect)knobFrame {
-    return CGRectMake(_on ? 23.0 : 3.0, 3.0, 22.0, 22.0);
+    // (Undo 1.2.1) 고정 23.0 이 아니라 실제 bounds 폭에서 계산 — 어떤 레이아웃 패스에서도 노브가 오른쪽/왼쪽 끝에 붙어 있다.
+    CGFloat w = self.bounds.size.width > 1.0 ? self.bounds.size.width : 48.0;
+    return CGRectMake(_on ? (w - 25.0) : 3.0, 3.0, 22.0, 22.0);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    CGFloat h = self.bounds.size.height > 1.0 ? self.bounds.size.height : 28.0;
     _track.frame = self.bounds;
+    _track.cornerRadius = h / 2.0;
     _knob.frame = [self knobFrame];
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:14.0].CGPath;
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:h / 2.0].CGPath;
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     return (point.x >= -10.0 && point.x <= self.bounds.size.width + 10.0 &&
@@ -4978,7 +4990,15 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
         if (hasSwitch) {
             _sw = [[VNGlassSwitch alloc] initWithFrame:CGRectMake(0.0, 0.0, 48.0, 28.0)];
             _sw.translatesAutoresizingMaskIntoConstraints = NO;
+            // (Undo 1.2.1) 스위치가 가로로 늘어나던 버그 수정 — 고정 48×28pt + 허깅/압축저항 Required.
+            //   (1.2 는 폭·높이 제약이 없어 짧은 라벨 행에서 트랙만 100~160pt 로 늘어나고 노브가 왼쪽에 남았다.)
+            [_sw setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+            [_sw setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+            [_sw setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+            [_sw setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
             [self addSubview:_sw];
+            [cs addObject:[_sw.widthAnchor constraintEqualToConstant:48.0]];
+            [cs addObject:[_sw.heightAnchor constraintEqualToConstant:28.0]];
             [cs addObject:[_sw.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12.0]];
             [cs addObject:[_sw.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]];
             [cs addObject:[text.trailingAnchor constraintEqualToAnchor:_sw.leadingAnchor constant:-10.0]];
@@ -4998,6 +5018,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 @property (nonatomic, strong) UIView *cardShadowView;          // 젤리 팝 애니메이션 대상
 @property (nonatomic, strong) UIVisualEffectView *blurView;    // 배경 블러
 - (BOOL)wantsFlipEntrance;
+- (void)triggerOpenBurstIfNeeded;
 @end
 
 @implementation VNSettingsViewController {
@@ -5220,7 +5241,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 
     _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.text = @"Undo 1.2";
+    _titleLabel.text = @"Undo 1.2.1";
     _titleLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightHeavy];
     _titleLabel.textColor = [UIColor whiteColor];
     _titleLabel.numberOfLines = 1;
@@ -5235,6 +5256,9 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     _subLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
     _subLabel.numberOfLines = 1;
     _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    // (Undo 1.2.1) 헤더 부제목이 '테마' 버튼 옆에서 말줄임(...) 되지 않게 한 줄 자동 축소
+    _subLabel.adjustsFontSizeToFitWidth = YES;
+    _subLabel.minimumScaleFactor = 0.72;
 
     UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _subLabel]];
     textStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -5425,7 +5449,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     // 정보
     UIView *h2 = [self sectionHeader:@"정보"];
     [_stack addArrangedSubview:h2];
-    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2 (Fast)"];
+    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2.1 (Fast)"];
     [self addInfoRowTitle:@"적용 중인 패치" detail:@"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치"];
 
     // ── 푸터: Fast · v26.11.2 | ‹ 테마명 › 순환 스위처
@@ -5586,11 +5610,18 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    // (Undo 1.2.1) 전환 애니메이터가 전환 시작 시점에 이미 예약한다(보통 no-op). 다른 경로로 표시됐을 때의 안전망.
+    [self triggerOpenBurstIfNeeded];
+}
+
+// (Undo 1.2.1) 첫 열림 파티클 버스트 — 미니앱 시안처럼 카드가 튀어오르는 순간(전환 시작 0.09초 뒤) 터뜨린다.
+//   (1.2 는 viewDidAppear 이후 0.12초 — 전환이 끝난 뒤라 카드가 이미 멈춘 다음에 나왔다.)
+- (void)triggerOpenBurstIfNeeded {
     if (_didOpenBurst) return;
     _didOpenBurst = YES;
     if ([self currentTheme].burst == VNBurstNone) return;
     __weak typeof(self) ws = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(ws) s = ws;
         if (!s || s.view.window == nil) return;
         [s spawnBurstForTheme:[s currentTheme]];
@@ -6517,6 +6548,11 @@ static inline CGAffineTransform VNIdentityTransform(void) {
     return VNScaleTransform(1.0, 1.0);
 }
 
+// (Undo 1.2.1) 등장 애니메이션 헬퍼 — 정의는 아래 animateFlipInWithCard: 앞에 있다.
+static CATransform3D VN3DPerspective(CGFloat distance);
+static CATransform3D VNFlipTransform(CGFloat rxDeg, CGFloat ryDeg, CGFloat scale, CGFloat ty);
+static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty);
+
 @interface VNJellyAnimator : NSObject <UIViewControllerAnimatedTransitioning>
 @property (nonatomic, assign) BOOL presenting;
 @end
@@ -6545,45 +6581,28 @@ static inline CGAffineTransform VNIdentityTransform(void) {
         UIView *blur = settings.blurView;
         blur.alpha = 0.0;
         card.alpha = 0.0;
-        card.transform = VNScaleTransform(0.45, 0.45);
+        card.transform = VNIdentityTransform();
+        card.layer.transform = VN3DIdentity();
+        // (Undo 1.2.1) CSS `.popup-zone { perspective: 1100px }` 와 동일 — 부모 레이어에 3D 원근을 준다(종료 시 identity 로 복원).
+        card.superview.layer.sublayerTransform = VN3DPerspective(1100.0);
 
-        // (Undo 1.2) 테마별 등장 전환 — flip 계열 테마(네온·홀로·크롬·매트릭스·스페이스)는 3D 플립 팝
-        if ([settings wantsFlipEntrance]) {
-            [self animateFlipInWithCard:card blur:blur context:transitionContext];
-            return;
-        }
+        // (Undo 1.2.1) 첫 열림 파티클 버스트 — 카드가 튀어오르는 순간 볼 수 있게 전환 시작과 함께 예약한다.
+        [settings triggerOpenBurstIfNeeded];
 
-        // 배경 블러는 부드럽게 페이드 인
-        [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        // 배경 블러 0.22초 ease-out · 카드 0.14초 ease-out — 반투명 고스트 없이 선명하게 등장
+        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
             blur.alpha = 1.0;
         } completion:nil];
-
-        // 9번 리퀴드 젤리 팝: 0.45(0%) → (1.12, 0.88)(35%) → (0.95, 1.06)(60%) → (1.03, 0.98)(80%) → identity(100%)
-        [UIView animateKeyframesWithDuration:0.62 delay:0.0
-                                      options:UIViewKeyframeAnimationOptionCalculationModeLinear
-                                   animations:^{
-            [UIView addKeyframeWithRelativeStartTime:0.00 relativeDuration:0.35 animations:^{
-                card.alpha = 1.0;
-                card.transform = VNScaleTransform(1.12, 0.88);
-            }];
-            [UIView addKeyframeWithRelativeStartTime:0.35 relativeDuration:0.25 animations:^{
-                card.transform = VNScaleTransform(0.95, 1.06);
-            }];
-            [UIView addKeyframeWithRelativeStartTime:0.60 relativeDuration:0.20 animations:^{
-                card.transform = VNScaleTransform(1.03, 0.98);
-            }];
-            [UIView addKeyframeWithRelativeStartTime:0.80 relativeDuration:0.20 animations:^{
-                card.transform = VNIdentityTransform();
-            }];
-        } completion:^(BOOL finished) {
-            // 최종 상태는 반드시 identity — 레티나(@3x)에서 글자·선이 흐려지지 않는다.
-            card.transform = VNIdentityTransform();
+        [UIView animateWithDuration:0.14 delay:0.0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
             card.alpha = 1.0;
-            blur.alpha = 1.0;
-            [card setNeedsLayout];
-            [card layoutIfNeeded];
-            [transitionContext completeTransition:YES];
-        }];
+        } completion:nil];
+
+        // (Undo 1.2.1) 테마별 등장 전환 — 미니앱 시안 index.html 의 @keyframes flipPop / jellyPop
+        if ([settings wantsFlipEntrance]) {
+            [self animateFlipInWithCard:card context:transitionContext];
+        } else {
+            [self animateJellyPopWithCard:card context:transitionContext];
+        }
     } else {
         UIViewController *fromVC = [transitionContext viewControllerForKey:UITransitionContextFromViewControllerKey];
         UIView *fromView = fromVC.view;
@@ -6599,6 +6618,8 @@ static inline CGAffineTransform VNIdentityTransform(void) {
             blur.alpha = 0.0;
         } completion:^(BOOL finished) {
             card.transform = VNIdentityTransform();
+            card.layer.transform = VN3DIdentity();
+            if (card.superview) card.superview.layer.sublayerTransform = VN3DIdentity();
             card.alpha = 1.0;
             blur.alpha = 1.0;
             [fromView removeFromSuperview];
@@ -6607,39 +6628,82 @@ static inline CGAffineTransform VNIdentityTransform(void) {
     }
 }
 
-// (Undo 1.2) flip 계열 테마 등장: rotateX 26° · rotateY -18° · scale 0.82 → identity (0.58초)
-- (void)animateFlipInWithCard:(UIView *)card blur:(UIView *)blur
-                       context:(id<UIViewControllerContextTransitioning>)transitionContext {
-    card.transform = VNIdentityTransform();
-    card.layer.transform = VN3DIdentity();
-    card.alpha = 0.0;
-    blur.alpha = 0.0;
-    card.layer.transform = VN3DIdentity();
-    CATransform3D from = VN3DIdentity();
-    from = VN3DTranslate(from, 0.0, 24.0, 0.0);
-    from = VN3DRotate(from, 26.0 * (CGFloat)M_PI / 180.0, 1.0, 0.0, 0.0);
-    from = VN3DRotate(from, -18.0 * (CGFloat)M_PI / 180.0, 0.0, 1.0, 0.0);
-    from = VN3DScale(from, 0.82, 0.82, 1.0);
-    CABasicAnimation *flip = VNNewBasicAnimation(@"transform");
-    flip.fromValue = [NSValue valueWithCATransform3D:from];
-    flip.toValue = [NSValue valueWithCATransform3D:VN3DIdentity()];
-    flip.duration = 0.58;
-    flip.timingFunction = VNNewTimingCurve(0.2f, 0.9f, 0.28f, 1.0f);
+// (Undo 1.2.1) 등장 애니메이션 — 미니앱 시안 work/undo_popup_themes/index.html 의 CSS 를 그대로 옮긴다.
+//   · perspective:1100px → 부모 레이어 sublayerTransform.m34 = -1/1100
+//   · transform 목록은 CSS 와 같은 적용 순서(행 벡터 규약): translateY → scale → rotateY → rotateX
+static CATransform3D VN3DPerspective(CGFloat distance) {
+    CATransform3D t = VN3DIdentity();
+    if (distance > 1.0) t.m34 = -1.0 / distance;
+    return t;
+}
+static CATransform3D VNFlipTransform(CGFloat rxDeg, CGFloat ryDeg, CGFloat scale, CGFloat ty) {
+    // CSS `rotateX(rx) rotateY(ry) scale(s) translateY(ty)`
+    CATransform3D t = VN3DIdentity();
+    t = VN3DTranslate(t, 0.0, ty, 0.0);
+    t = VN3DScale(t, scale, scale, 1.0);
+    t = VN3DRotate(t, ryDeg * (CGFloat)M_PI / 180.0, 0.0, 1.0, 0.0);
+    t = VN3DRotate(t, rxDeg * (CGFloat)M_PI / 180.0, 1.0, 0.0, 0.0);
+    return t;
+}
+static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty) {
+    // CSS `scale(sx, sy) translateY(ty)`
+    CATransform3D t = VN3DIdentity();
+    t = VN3DTranslate(t, 0.0, ty, 0.0);
+    t = VN3DScale(t, sx, sy, 1.0);
+    return t;
+}
+
+// (Undo 1.2.1) 공통 실행 — 키프레임 애니메이션(구간별 CSS 곡선)이 끝나면 정착·원근 복원·전환 완료
+- (void)runEntranceAnimation:(CAAnimation *)anim card:(UIView *)card
+                     context:(id<UIViewControllerContextTransitioning>)transitionContext {
+    UIView *host = card.superview;
     [VNTxn() begin];
     [VNTxn() setCompletionBlock:^{
+        // 최종 상태는 반드시 identity — 레티나(@3x)에서 글자·선이 흐려지지 않는다.
         card.layer.transform = VN3DIdentity();
+        card.transform = VNIdentityTransform();
         card.alpha = 1.0;
-        blur.alpha = 1.0;
+        host.layer.sublayerTransform = VN3DIdentity();
         [card setNeedsLayout];
         [card layoutIfNeeded];
         [transitionContext completeTransition:YES];
     }];
-    [card.layer addAnimation:flip forKey:@"vnpresentflip"];
+    if (anim) [card.layer addAnimation:anim forKey:@"vnpresentpop"];
     [VNTxn() commit];
-    [UIView animateWithDuration:0.30 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-        card.alpha = 1.0;
-        blur.alpha = 1.0;
-    } completion:nil];
+}
+
+// (Undo 1.2.1) flip 계열 테마(네온·홀로·크롬·매트릭스·스페이스) — @keyframes flipPop 0.58s cubic-bezier(.2,.9,.28,1)
+//   0% rotateX(26°) rotateY(-18°) scale(0.82) translateY(24) → 55% rotateX(-5°) rotateY(4°) scale(1.03) translateY(-3) → 100% identity
+- (void)animateFlipInWithCard:(UIView *)card context:(id<UIViewControllerContextTransitioning>)transitionContext {
+    CAKeyframeAnimation *flip = VNNewKeyframeAnimation(@"transform");
+    if (flip) {
+        flip.values = @[[NSValue valueWithCATransform3D:VNFlipTransform(26.0, -18.0, 0.82, 24.0)],
+                        [NSValue valueWithCATransform3D:VNFlipTransform(-5.0, 4.0, 1.03, -3.0)],
+                        [NSValue valueWithCATransform3D:VN3DIdentity()]];
+        flip.keyTimes = @[@0.0, @0.55, @1.0];
+        id curve = VNNewTimingCurve(0.2f, 0.9f, 0.28f, 1.0f);
+        if (curve) flip.timingFunctions = @[curve, curve];
+        flip.duration = 0.58;
+    }
+    [self runEntranceAnimation:flip card:card context:transitionContext];
+}
+
+// (Undo 1.2.1) 젤리 계열 테마(오로라·골드·젤리·오션·선셋) — @keyframes jellyPop 0.62s cubic-bezier(.22,1,.36,1)
+//   0% scale(0.68,1.24) translateY(34) → 38% (1.06,0.94) -6 → 62% (0.97,1.03) +2 → 82% (1.015,0.99) -1 → 100% identity
+- (void)animateJellyPopWithCard:(UIView *)card context:(id<UIViewControllerContextTransitioning>)transitionContext {
+    CAKeyframeAnimation *pop = VNNewKeyframeAnimation(@"transform");
+    if (pop) {
+        pop.values = @[[NSValue valueWithCATransform3D:VNJellyTransform(0.68, 1.24, 34.0)],
+                       [NSValue valueWithCATransform3D:VNJellyTransform(1.06, 0.94, -6.0)],
+                       [NSValue valueWithCATransform3D:VNJellyTransform(0.97, 1.03, 2.0)],
+                       [NSValue valueWithCATransform3D:VNJellyTransform(1.015, 0.99, -1.0)],
+                       [NSValue valueWithCATransform3D:VN3DIdentity()]];
+        pop.keyTimes = @[@0.0, @0.38, @0.62, @0.82, @1.0];
+        id jcurve = VNNewTimingCurve(0.22f, 1.0f, 0.36f, 1.0f);
+        if (jcurve) pop.timingFunctions = @[jcurve, jcurve, jcurve, jcurve];
+        pop.duration = 0.62;
+    }
+    [self runEntranceAnimation:pop card:card context:transitionContext];
 }
 
 @end
