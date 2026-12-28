@@ -283,6 +283,16 @@
 //                              CSS `.popup-zone { perspective: 1100px }` 와 동일하게 부모 레이어 sublayerTransform.m34 = -1/1100, 카드 alpha 0.14s·블러 0.22s ease-out.
 //                        — (3) 첫 열림 파티클 버스트를 전환 시작 직후(0.09s)로 당김. (4) 헤더 부제목 adjustsFontSizeToFitWidth(minimumScaleFactor 0.72)로 말줄임 제거.
 //                        — 테마 10종·스위처·내부 키·Undo 1.1 훅·오프셋 그대로.
+//                  · Undo 1.2.2 (Fast) (2026-12-28): Undo 1.2.1 실기기 제보 2건 — 표시 버전 "Undo 1.2.2 (Fast)".
+//                        — (1) 3D 깊이 클리핑 수정: 카드를 투명 무대 뷰(_cardStageView = VNCardStageView) 안에 넣고 원근(m34 = -1/1100)은
+//                              무대 레이어에만 적용. self.view.layer.sublayerTransform 은 항상 identity — blurView(z -500)·ambientHost(z -200)·
+//                              burstHost(z 600) 가 카드와 같은 3D 공간에 끼어들어 카드가 대각선으로 잘리거나 삼켜지던 문제(f_06/f_07) 제거.
+//                              cardShadowView.layer.zPosition = 500. 무대 hitTest 는 카드 바깥 터치를 통과시켜 배경 탭 닫기 유지.
+//                              등장/퇴장 완료·viewDidDisappear 에서 무대 sublayerTransform·카드 transform 을 VN3DIdentity() 로 원복(resetCardStageTransform).
+//                        — (2) 상단 미니멀 정리: 헤더 왼쪽은 U 로고 배지만(_titleLabel·_subLabel 제거), 오른쪽 테마 필+× 유지.
+//                              푸터는 Fast · v26.11.2 그대로, 정보 행 버전은 "Undo 1.2.2 (Fast)".
+//                        — (3) _burstHost 는 무대 위(self.view 마지막 서브뷰) zPosition 600 · clipsToBounds NO — 열림 파티클이 카드 위로 선명하게 보이도록.
+//                        — 스위치(48×28)·테마 10종·스위처·내부 키·Undo 1.1 훅·오프셋 그대로.
 //  3) 흔들기 메뉴: 기기 흔들기(UIEventSubtypeMotionShake)로 Vanish 설정 시트를 연다.
 //                  다크/라이트 자동 대응, UISwitch 토글, 설정은 NSUserDefaults 에 저장.
 //
@@ -5014,11 +5024,30 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 
 #pragma mark - 3-c) 설정 뷰컨트롤러 (다크 글라스 팝업)
 
+// (Undo 1.2.2) 카드 전용 3D 무대 뷰.
+//   Undo 1.2.1 은 self.view.layer 에 sublayerTransform(m34) 을 걸어, self.view 의 형제 레이어인 blurView 까지
+//   같은 3D 공간(z=0)에 들어가 카드가 회전하는 동안 blurView 가 카드를 대각선으로 가르고(f_06) 삼켜 버렸다(f_07).
+//   카드는 이 투명 무대 안에만 두고 원근은 무대 레이어에만 건다.
+//   무대는 화면 전체를 덮되 카드 바깥 터치는 통과(hitTest nil)시켜 배경 탭 닫기·터치가 막히지 않게 한다.
+@interface VNCardStageView : UIView
+@end
+
+@implementation VNCardStageView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return (hit == self) ? nil : hit;
+}
+
+@end
+
 @interface VNSettingsViewController : UIViewController <UIGestureRecognizerDelegate>
-@property (nonatomic, strong) UIView *cardShadowView;          // 젤리 팝 애니메이션 대상
+@property (nonatomic, strong) UIView *cardStageView;           // (Undo 1.2.2) 카드 전용 투명 3D 무대 (blurView·ambient·burst 와 형제)
+@property (nonatomic, strong) UIView *cardShadowView;          // 젤리 팝 애니메이션 대상 (_cardStageView 안)
 @property (nonatomic, strong) UIVisualEffectView *blurView;    // 배경 블러
 - (BOOL)wantsFlipEntrance;
 - (void)triggerOpenBurstIfNeeded;
+- (void)resetCardStageTransform;
 @end
 
 @implementation VNSettingsViewController {
@@ -5052,8 +5081,6 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     UIView *_headerView;
     UIView *_brandDot;
     UILabel *_brandLabel;
-    UILabel *_titleLabel;
-    UILabel *_subLabel;
     VNPillControl *_headThemeBtn;
     VNSwatchDotView *_headSwatch;
     UIButton *_closeButton;
@@ -5105,6 +5132,8 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     self.blurView.alpha = 0.0;
     self.blurView.userInteractionEnabled = YES;
     self.blurView.contentView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
+    // (Undo 1.2.2) 배경 레이어는 카드 무대보다 항상 아래 — 깊이 정렬과 무관하게 zPosition 으로 고정.
+    self.blurView.layer.zPosition = -500.0;
     [self.view addSubview:self.blurView];
     [NSLayoutConstraint activateConstraints:@[
         [self.blurView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
@@ -5121,6 +5150,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     _ambientHost.translatesAutoresizingMaskIntoConstraints = NO;
     _ambientHost.userInteractionEnabled = NO;
     _ambientHost.backgroundColor = [UIColor clearColor];
+    _ambientHost.layer.zPosition = -200.0;                      // (Undo 1.2.2) blurView 위, 카드 무대 아래
     [self.view addSubview:_ambientHost];
     _ambientLayer = VNNewGradientLayer();
     _ambientLayer.type = VNGradRadial();
@@ -5129,15 +5159,31 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     _ambientLayer.locations = @[@0.0, @0.5, @1.0];
     [_ambientHost.layer addSublayer:_ambientLayer];
 
-    // 그림자 래퍼 + 카드 (젤리 팝 애니메이션 대상 = cardShadowView)
+    // (Undo 1.2.2) 카드 전용 3D 무대 — blurView(z -500)·앰비언트(z -200)보다 위, 버스트(z 600)보다 아래.
+    //   원근(m34)은 이 무대 레이어에만 건다(VNJellyAnimator). self.view.layer.sublayerTransform 은 항상 identity.
+    self.cardStageView = [[VNCardStageView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
+    self.cardStageView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.cardStageView.backgroundColor = [UIColor clearColor];
+    self.cardStageView.opaque = NO;
+    self.cardStageView.layer.zPosition = 0.0;
+    [self.view addSubview:self.cardStageView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.cardStageView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.cardStageView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.cardStageView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.cardStageView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+
+    // 그림자 래퍼 + 카드 (젤리 팝 애니메이션 대상 = cardShadowView · 무대의 유일한 자식)
     self.cardShadowView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     self.cardShadowView.translatesAutoresizingMaskIntoConstraints = NO;
     self.cardShadowView.backgroundColor = [UIColor clearColor];
+    self.cardShadowView.layer.zPosition = 500.0;                // (Undo 1.2.2) 무대 안에서 항상 맨 앞
     self.cardShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
     self.cardShadowView.layer.shadowOpacity = 0.55;
     self.cardShadowView.layer.shadowRadius = 28.0;
     self.cardShadowView.layer.shadowOffset = CGSizeMake(0.0, 14.0);
-    [self.view addSubview:self.cardShadowView];
+    [self.cardStageView addSubview:self.cardShadowView];
 
     [NSLayoutConstraint activateConstraints:@[
         [_ambientHost.centerXAnchor constraintEqualToAnchor:self.cardShadowView.centerXAnchor],
@@ -5217,7 +5263,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     }
     [NSLayoutConstraint activateConstraints:pins];
 
-    // ── 헤더: U · Undo 1.2 · 테마/× 버튼
+    // ── 헤더: U 로고 배지 + 테마/× 버튼 (Undo 1.2.2 — 상단 미니멀: 버전 제목·테마 부제목 제거, U 배지만)
     _headerView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
     _headerView.translatesAutoresizingMaskIntoConstraints = NO;
     _headerView.backgroundColor = [UIColor clearColor];
@@ -5238,34 +5284,6 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     _brandLabel.textColor = [UIColor whiteColor];
     _brandLabel.textAlignment = NSTextAlignmentCenter;
     [_brandDot addSubview:_brandLabel];
-
-    _titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.text = @"Undo 1.2.1";
-    _titleLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightHeavy];
-    _titleLabel.textColor = [UIColor whiteColor];
-    _titleLabel.numberOfLines = 1;
-    _titleLabel.layer.shadowOpacity = 0.55;
-    _titleLabel.layer.shadowRadius = 6.0;
-    _titleLabel.layer.shadowOffset = CGSizeMake(0.0, 0.0);
-    _titleLabel.layer.masksToBounds = NO;
-
-    _subLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 0.0, 0.0)];
-    _subLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _subLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
-    _subLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
-    _subLabel.numberOfLines = 1;
-    _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    // (Undo 1.2.1) 헤더 부제목이 '테마' 버튼 옆에서 말줄임(...) 되지 않게 한 줄 자동 축소
-    _subLabel.adjustsFontSizeToFitWidth = YES;
-    _subLabel.minimumScaleFactor = 0.72;
-
-    UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _subLabel]];
-    textStack.translatesAutoresizingMaskIntoConstraints = NO;
-    textStack.axis = UILayoutConstraintAxisVertical;
-    textStack.alignment = UIStackViewAlignmentLeading;
-    textStack.spacing = 1.0;
-    [_headerView addSubview:textStack];
 
     _closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _closeButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -5297,10 +5315,6 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
         [_brandDot.heightAnchor constraintEqualToConstant:34.0],
         [_brandLabel.centerXAnchor constraintEqualToAnchor:_brandDot.centerXAnchor],
         [_brandLabel.centerYAnchor constraintEqualToAnchor:_brandDot.centerYAnchor],
-
-        [textStack.leadingAnchor constraintEqualToAnchor:_brandDot.trailingAnchor constant:10.0],
-        [textStack.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
-        [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:_headThemeBtn.leadingAnchor constant:-6.0],
 
         [_closeButton.trailingAnchor constraintEqualToAnchor:_headerView.trailingAnchor],
         [_closeButton.centerYAnchor constraintEqualToAnchor:_headerView.centerYAnchor],
@@ -5449,7 +5463,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     // 정보
     UIView *h2 = [self sectionHeader:@"정보"];
     [_stack addArrangedSubview:h2];
-    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2.1 (Fast)"];
+    [self addInfoRowTitle:@"버전" detail:@"Undo 1.2.2 (Fast)"];
     [self addInfoRowTitle:@"적용 중인 패치" detail:@"MultiKaTalkFix · Undo(SQL 투영) · 삭제메시지 바이너리 패치"];
 
     // ── 푸터: Fast · v26.11.2 | ‹ 테마명 › 순환 스위처
@@ -5569,8 +5583,10 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     _burstHost.translatesAutoresizingMaskIntoConstraints = NO;
     _burstHost.backgroundColor = [UIColor clearColor];
     _burstHost.userInteractionEnabled = NO;
-    _burstHost.clipsToBounds = YES;
-    [self.view insertSubview:_burstHost aboveSubview:self.cardShadowView];
+    _burstHost.clipsToBounds = NO;                              // (Undo 1.2.2) 파티클을 자르지 않는다 (무대·카드 위 z 600)
+    _burstHost.layer.masksToBounds = NO;
+    _burstHost.layer.zPosition = 600.0;
+    [self.view addSubview:_burstHost];                          // 무대(cardStageView) 다음에 추가 → 깊이 정렬 없이 항상 맨 위
     [NSLayoutConstraint activateConstraints:@[
         [_burstHost.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [_burstHost.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -5634,6 +5650,22 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
     [_sheenLayer removeAllAnimations];
     [_fxHost.layer removeAllAnimations];
     _tiltPan.enabled = NO;
+}
+
+// (Undo 1.2.2) 카드 무대 원근·카드 변환을 확실히 원복 — 등장/퇴장 완료 후나 화면이 사라질 때 항상 identity.
+//   무대 레이어 sublayerTransform 에 m34 가 남으면 정지 상태에서도 원근 변환이 걸려 카드 가장자리가 어긋난다.
+- (void)resetCardStageTransform {
+    [VNTxn() begin];
+    [VNTxn() setDisableActions:YES];
+    if (self.cardStageView) self.cardStageView.layer.sublayerTransform = VN3DIdentity();
+    if (self.cardShadowView) self.cardShadowView.layer.transform = VN3DIdentity();
+    if (self.view) self.view.layer.sublayerTransform = VN3DIdentity();
+    [VNTxn() commit];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self resetCardStageTransform];
 }
 
 #pragma mark - 3-c-1) 테마 적용
@@ -5715,8 +5747,7 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
                              (__bridge id)[t.glow colorWithAlphaComponent:0.26].CGColor,
                              (__bridge id)[UIColor clearColor].CGColor];
 
-    // 제목 글로우
-    _titleLabel.layer.shadowColor = t.accent.CGColor;
+    // 제목 글로우 (Undo 1.2.2 — 헤더 제목 라벨 제거: U 배지 색으로 대신한다)
 
     // 스위치 색
     for (VNGlassSwitch *sw in _switches) {
@@ -5739,8 +5770,6 @@ static NSInteger VNThemeIndexOfKey(NSString *key) {
 }
 
 - (void)applyViewTheme:(VNTheme *)t {
-    _titleLabel.textColor = t.accent;
-    _subLabel.text = t.sub;
     _brandLabel.textColor = t.accent;
     _brandDot.layer.borderColor = [t.accent colorWithAlphaComponent:0.5].CGColor;
     _brandDot.backgroundColor = [t.accent colorWithAlphaComponent:0.12];
@@ -6579,12 +6608,15 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty);
 
         UIView *card = settings.cardShadowView;
         UIView *blur = settings.blurView;
+        UIView *stage = settings.cardStageView;
         blur.alpha = 0.0;
         card.alpha = 0.0;
         card.transform = VNIdentityTransform();
         card.layer.transform = VN3DIdentity();
-        // (Undo 1.2.1) CSS `.popup-zone { perspective: 1100px }` 와 동일 — 부모 레이어에 3D 원근을 준다(종료 시 identity 로 복원).
-        card.superview.layer.sublayerTransform = VN3DPerspective(1100.0);
+        // (Undo 1.2.2) CSS `.popup-zone { perspective: 1100px }` — 원근은 카드 전용 무대(cardStageView) 레이어에만 건다.
+        //   self.view.layer.sublayerTransform 은 항상 identity — blurView·ambient·burst 가 3D 깊이 정렬에 끼어들지 않는다.
+        settings.view.layer.sublayerTransform = VN3DIdentity();
+        if (stage) stage.layer.sublayerTransform = VN3DPerspective(1100.0);
 
         // (Undo 1.2.1) 첫 열림 파티클 버스트 — 카드가 튀어오르는 순간 볼 수 있게 전환 시작과 함께 예약한다.
         [settings triggerOpenBurstIfNeeded];
@@ -6608,9 +6640,13 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty);
         UIView *fromView = fromVC.view;
         UIView *card = nil;
         UIView *blur = nil;
+        UIView *stage = nil;
+        VNSettingsViewController *settings = nil;
         if ([fromVC isKindOfClass:[VNSettingsViewController class]]) {
-            card = ((VNSettingsViewController *)fromVC).cardShadowView;
-            blur = ((VNSettingsViewController *)fromVC).blurView;
+            settings = (VNSettingsViewController *)fromVC;
+            card = settings.cardShadowView;
+            blur = settings.blurView;
+            stage = settings.cardStageView;
         }
         [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
             card.transform = VNScaleTransform(0.90, 0.90);
@@ -6619,7 +6655,12 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty);
         } completion:^(BOOL finished) {
             card.transform = VNIdentityTransform();
             card.layer.transform = VN3DIdentity();
-            if (card.superview) card.superview.layer.sublayerTransform = VN3DIdentity();
+            if (stage) stage.layer.sublayerTransform = VN3DIdentity();
+            if (settings) {
+                [settings resetCardStageTransform];
+            } else if (card.superview) {
+                card.superview.layer.sublayerTransform = VN3DIdentity();
+            }
             card.alpha = 1.0;
             blur.alpha = 1.0;
             [fromView removeFromSuperview];
@@ -6629,7 +6670,7 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty);
 }
 
 // (Undo 1.2.1) 등장 애니메이션 — 미니앱 시안 work/undo_popup_themes/index.html 의 CSS 를 그대로 옮긴다.
-//   · perspective:1100px → 부모 레이어 sublayerTransform.m34 = -1/1100
+//   · perspective:1100px → (Undo 1.2.2) 카드 전용 무대(cardStageView) 레이어 sublayerTransform.m34 = -1/1100
 //   · transform 목록은 CSS 와 같은 적용 순서(행 벡터 규약): translateY → scale → rotateY → rotateX
 static CATransform3D VN3DPerspective(CGFloat distance) {
     CATransform3D t = VN3DIdentity();
@@ -6656,7 +6697,7 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty) {
 // (Undo 1.2.1) 공통 실행 — 키프레임 애니메이션(구간별 CSS 곡선)이 끝나면 정착·원근 복원·전환 완료
 - (void)runEntranceAnimation:(CAAnimation *)anim card:(UIView *)card
                      context:(id<UIViewControllerContextTransitioning>)transitionContext {
-    UIView *host = card.superview;
+    UIView *host = card.superview;   // (Undo 1.2.2) = _cardStageView — 원근 m34 는 여기에만 걸린다
     [VNTxn() begin];
     [VNTxn() setCompletionBlock:^{
         // 최종 상태는 반드시 identity — 레티나(@3x)에서 글자·선이 흐려지지 않는다.
@@ -6664,6 +6705,7 @@ static CATransform3D VNJellyTransform(CGFloat sx, CGFloat sy, CGFloat ty) {
         card.transform = VNIdentityTransform();
         card.alpha = 1.0;
         host.layer.sublayerTransform = VN3DIdentity();
+        if (host.superview) host.superview.layer.sublayerTransform = VN3DIdentity();
         [card setNeedsLayout];
         [card layoutIfNeeded];
         [transitionContext completeTransition:YES];
