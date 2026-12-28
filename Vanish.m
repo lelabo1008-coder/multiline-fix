@@ -6413,7 +6413,7 @@ static CGFloat VNSpawnMatrixGlyphs(CALayer *host, NSArray *colors, CGPoint cente
     if (!_burstHost || t.burst == VNBurstNone || t.burstColors.count == 0) return;
 
     // (Undo 1.2.3) 레이아웃 전(폭 0)이어도 조용히 포기하지 않는다 — _innerView → cardShadowView → 화면 중앙 순으로 대체.
-    CGRect cardRect = CGRectZero;
+    CGRect cardRect = CGRectMake(0.0, 0.0, 0.0, 0.0);   // CGRectZero 는 CoreGraphics 외부 심볼(미연결) → CGRectMake
     if (_innerView.bounds.size.width >= 10.0 && _innerView.bounds.size.height >= 10.0) {
         cardRect = [self.view convertRect:_innerView.bounds fromView:_innerView];
     } else if (self.cardShadowView.bounds.size.width >= 10.0 && self.cardShadowView.bounds.size.height >= 10.0) {
